@@ -14,6 +14,7 @@ Standard-compatible extensions:
           ~/.agents/skills, ~/.openclaw/skills, ~/.openclaw/workspace/skills, ~/.lmstudio/skills,
           plus any folders in the "Extra skill folders" setting. The model sees each skill's name
           and description, and loads the full instructions with the skill tool when it needs them.
+          A skill can also ship a tools.json; those tools appear only after the skill is loaded.
   Tools   Built-in bash/read/write/edit/glob/grep, plus MCP servers from mcp.json files in the
           standard {"mcpServers": {...}} format (stdio "command"/"args"/"env", or "url" for HTTP).
   AGENTS.md (or CLAUDE.md) in the working folder is added to the instructions.
@@ -80,6 +81,7 @@ DAEMON_DEFAULTS = {
 
 SKILL_DIRS = [".agents/skills", "~/.config/clippy/skills", "~/.agents/skills", "~/.openclaw/skills",
               "~/.openclaw/workspace/skills", "~/.lmstudio/skills"]
+SKILL_DIRS.append(str(Path(__file__).resolve().parent / "skills"))  # skills bundled with Clippy
 # Read-only tools still ask before touching these.
 DENY = [".ssh", ".gnupg", ".password-store", ".aws", ".kube", ".mozilla", ".pki", ".netrc",
         ".git-credentials", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
@@ -340,6 +342,27 @@ def find_skills(cwd):
                 skills[name] = {"name": name, "description": meta["description"], "path": path}
             subdirs[:] = []  # a skill's own subfolders aren't more skills
     return skills
+
+
+def skill_tools(skill):
+    """Tools a skill brings along in a tools.json next to its SKILL.md. They are added only once the
+    skill is loaded, so the model doesn't pay for them (in prompt size) until it picks that skill.
+    {"tools": [{"name": "...", "description": "...", "parameters": {JSON schema},
+                "command": ["python3", "{skill}/script.py", "sub"], "readOnly": true, "timeout": 300}]}
+    The tool's arguments are passed to the command as one extra argument: a JSON object."""
+    f = skill["path"].parent / "tools.json"
+    if not f.is_file():
+        return {}
+    out = {}
+    for t in json.loads(f.read_text()).get("tools") or []:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", str(t.get("name", "")))[:64]
+        if not name or name in BUILTIN or not isinstance(t.get("command"), list):
+            continue
+        out[name] = {"description": str(t.get("description") or name), "skill": skill["name"],
+                     "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                     "command": [str(x).replace("{skill}", str(skill["path"].parent)) for x in t["command"]],
+                     "read_only": bool(t.get("readOnly")), "timeout": int(t.get("timeout") or 0)}
+    return out
 
 
 # ------------------------------------------------------------------ MCP client
@@ -614,8 +637,17 @@ class Tools:
         if not s:
             raise RuntimeError("Unknown skill. Available: " + (", ".join(self.a.skills) or "none"))
         _, body = parse_frontmatter(s["path"].read_text(errors="replace"))
+        extra = ""
+        if hasattr(self.a, "skill_tools"):
+            try:
+                new = skill_tools(s)
+            except (OSError, ValueError) as e:
+                new, extra = {}, f"\n\n(This skill's tools.json is broken: {e})"
+            if new:
+                self.a.skill_tools.update(new)
+                extra = "\n\nThis skill added tools you can call now: " + ", ".join(new)
         return (f"Skill '{s['name']}' (folder: {s['path'].parent}; relative paths in it are inside that "
-                f"folder)\n\n{body.strip()}")
+                f"folder)\n\n{body.strip()}{extra}")
 
 
 def ask_line(prompt):
@@ -1181,6 +1213,7 @@ class Agent:
             self.pp_rate = None
         self.tools = Tools(self)
         self.always = set()   # tools approved for the whole session
+        self.skill_tools = {}  # tools added by skills loaded in this conversation
         self.n_tools = 0
         self.reset()
 
@@ -1199,6 +1232,7 @@ class Agent:
 
     def reset(self):
         self.messages = [{"role": "system", "content": self.system_prompt()}]
+        self.skill_tools = {}
         self.last_est = 0
 
     def schemas(self):
@@ -1209,6 +1243,9 @@ class Agent:
             out.append({"type": "function", "function": {
                 "name": key, "description": clip(t.get("description") or t["name"], 400),
                 "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}}})
+        for key, t in self.skill_tools.items():
+            out.append({"type": "function", "function": {
+                "name": key, "description": clip(t["description"], 400), "parameters": t["parameters"]}})
         return out
 
     # ---- context management: keep the prompt inside the loaded context window
@@ -1399,6 +1436,8 @@ class Agent:
             return self.approval != "auto-edit"
         if name in self.mcp_tools:
             return not (self.mcp_tools[name][1].get("annotations") or {}).get("readOnlyHint")
+        if name in self.skill_tools:
+            return not self.skill_tools[name]["read_only"]
         return True
 
     def approve(self, name, args):
@@ -1430,7 +1469,10 @@ class Agent:
         cwd = self.cwd
         label = "$ " + str(args.get("command", ""))[:60] if name == "bash" else name
         limit = max(1, min(int(args.get("timeout") or CFG["daemon_cmd_timeout"]), 600)) if name == "bash" else None
-        where = " in sandbox" if self.sandbox and (name in BUILTIN and name != "skill" or name in self.mcp_tools) else ""
+        if name in self.skill_tools:
+            limit = max(1, min(self.skill_tools[name]["timeout"] or int(CFG["daemon_cmd_timeout"]), 600))
+        where = " in sandbox" if self.sandbox and (name in BUILTIN and name != "skill" or name in self.mcp_tools
+                                                  or name in self.skill_tools) else ""
 
         def running(t):
             if limit and t > 3:
@@ -1446,7 +1488,9 @@ class Agent:
         finally:
             STATUS.stop()
         took = time.time() - t0
-        if self.sandbox and (name in ("bash", "write", "edit") or (name in self.mcp_tools and not (
+        if self.sandbox and name in self.skill_tools and not self.skill_tools[name]["read_only"]:
+            self.sandbox.record("bash", {"command": self.skill_command(name, args)}, cwd, out)  # replayable
+        elif self.sandbox and (name in ("bash", "write", "edit") or (name in self.mcp_tools and not (
                 self.mcp_tools[name][1].get("annotations") or {}).get("readOnlyHint"))):
             self.sandbox.record(name, args, cwd, out)
         preview = out if len(out) < 500 else out[:500] + f"... [{len(out)} chars]"
@@ -1467,7 +1511,14 @@ class Agent:
         if name in self.mcp_tools:
             srv, t = self.mcp_tools[name]
             return srv.call(t["name"], args)
+        if name in self.skill_tools:  # runs like a bash command, so the sandbox applies to it too
+            t = self.skill_tools[name]
+            return self.execute("bash", {"command": self.skill_command(name, args),
+                                         "timeout": t["timeout"] or CFG["daemon_cmd_timeout"]})
         return f"Error: unknown tool {name}"
+
+    def skill_command(self, name, args):
+        return shlex.join(self.skill_tools[name]["command"] + [json.dumps(args)])
 
     def turn(self, text):
         """One user request, then the /notify script (if set) once it has finished."""
@@ -1497,6 +1548,7 @@ class Agent:
         try:
             for step in range(1, int(CFG["daemon_max_steps"]) + 1):
                 self.steps = step
+                tools = self.schemas()  # a skill loaded last step may have added tools
                 self.compact(tools)
                 msg, usage, st = self.call(tools, step)
                 if usage:

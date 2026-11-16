@@ -1,0 +1,92 @@
+{
+  "tools": [
+    {
+      "name": "kicad_overview",
+      "description": "Summarize a KiCad project: sheets, bill of materials, board size/layers/smallest track, and a list of likely design mistakes (missing footprints or decoupling caps, one-pin nets...). Quick first look at an existing project.",
+      "command": [
+        "python3",
+        "{skill}/kicad_tool.py",
+        "overview"
+      ],
+      "readOnly": true,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Project folder, .kicad_pro, .kicad_sch or .kicad_pcb file"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "kicad_check",
+      "description": "Test the design: run ERC on the schematic and DRC on the board (with schematic/board parity). Returns problems grouped by type with examples and positions in mm.",
+      "command": [
+        "python3",
+        "{skill}/kicad_tool.py",
+        "check"
+      ],
+      "readOnly": true,
+      "timeout": 300,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Project folder or KiCad file"
+          },
+          "which": {
+            "type": "string",
+            "enum": [
+              "all",
+              "erc",
+              "drc"
+            ],
+            "description": "Which checks (default all)"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "How many example problems to show (default 12)"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "kicad_nets",
+      "description": "Look at connections. With part (e.g. U1): every pin and what it connects to. With net (e.g. VCC, SDA): every pin on that net. With neither: list the named nets.",
+      "command": [
+        "python3",
+        "{skill}/kicad_tool.py",
+        "nets"
+      ],
+      "readOnly": true,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Project folder or KiCad file"
+          },
+          "part": {
+            "type": "string",
+            "description": "Reference designator, e.g. U1"
+          },
+          "net": {
+            "type": "string",
+            "description": "Net name or part of it, e.g. VCC"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  ]
+}

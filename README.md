@@ -32,10 +32,23 @@ git diff | python3 clippy_daemon.py -p "write a commit message for this"
 ```
 
 - **Tools:** `bash`, `read`, `write`, `edit`, `glob`, `grep`, plus any **MCP servers** from standard `mcp.json` files (stdio or HTTP).
-- **Skills:** standard [Agent Skills](https://agentskills.io) folders (`<name>/SKILL.md`), the same format used by OpenClaw, Claude Code and LM Studio. It looks in `./.agents/skills`, `~/.config/clippy/skills`, `~/.agents/skills`, `~/.openclaw/skills` and `~/.lmstudio/skills`.
+- **Skills:** standard [Agent Skills](https://agentskills.io) folders (`<name>/SKILL.md`), the same format used by OpenClaw, Claude Code and LM Studio. It looks in `./.agents/skills`, `~/.config/clippy/skills`, `~/.agents/skills`, `~/.openclaw/skills` and `~/.lmstudio/skills`, plus the `skills/` folder that ships with Clippy.
+- **Skill tools:** a skill can include a `tools.json`. Its tools are only offered to the model after it loads that skill, so they cost no prompt space until they're needed. Each tool runs a command with its arguments as one JSON argument; `readOnly` tools run without asking, and the rest follow the approval mode and the sandbox like `bash`.
 - **`AGENTS.md` / `CLAUDE.md`** in the working folder are added to the instructions.
 - **Approvals:** `ask`, `auto-edit` or `yolo`. At any prompt you can also type feedback instead of yes/no.
 - Live status line with timers, tokens/s and a context-usage bar. The conversation is compacted automatically when it gets long.
+
+### Electronics and KiCad
+
+The bundled **`circuit-design`** skill is the starting point for circuit work: it checks a requested circuit for things that would break (an LED with no resistor, shorts, overvoltage) before building it, carries short reference notes from Ohm's law up to PCB layout and signal integrity, and adds three read-only tools (`kicad_overview`, `kicad_check`, `kicad_nets`). It needs KiCad 8+ (`kicad-cli`).
+
+For drawing schematics, routing boards and fab exports it hands off to [roccoagain/kicad-agent-skills](https://github.com/roccoagain/kicad-agent-skills) (MIT, KiCad 10), installed separately:
+
+```sh
+git clone --depth 1 https://github.com/roccoagain/kicad-agent-skills.git /tmp/kas
+mkdir -p ~/.agents/skills && cp -r /tmp/kas/skills/* ~/.agents/skills/
+sudo dnf install -y kicad poppler-utils librsvg2-tools ngspice   # Fedora
+```
 
 ### Sandbox mode
 
