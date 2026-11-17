@@ -19,7 +19,7 @@ Both are single Python files designed for **small local models** (tested with a 
 - **Every action asks first.** You can let specific harmless tools (volume, brightness...) run without asking.
 - Credential folders (`~/.ssh`, `~/.gnupg`, browser profiles, keyrings...) are off limits to file tools.
 - A settings dialog for the model, server, context length, temperature, approvals and Clippy Daemon.
-- The **`>_` button** opens Clippy Daemon in a terminal, unloading Clippy's model first if you want the RAM back.
+- The **`>_` button** opens Clippy Daemon in a terminal, unloading Clippy's model first only when the daemon is set to a different model (the same model stays loaded and is reused).
 
 Adding a tool means writing a function and putting a `@reg(...)` line above it.
 

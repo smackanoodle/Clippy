@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Clippy Daemon: Clippy as a terminal agent for automating CLI workflows (LM Studio).
 
-Launch it from Clippy's  >_  button (ejects Clippy's model first), or run it directly:
+Launch it from Clippy's  >_  button (ejects Clippy's model if the daemon uses another), or run it directly:
     python3 clippy_daemon.py                    interactive session
     python3 clippy_daemon.py -p "task"          one-shot (scripts/cron); add --yes to skip approvals
     git diff | python3 clippy_daemon.py -p "write a commit message for this"
@@ -70,7 +70,7 @@ DAEMON_DEFAULTS = {
     "daemon_thinking": None,      # None = don't send enable_thinking
     "daemon_load": True,          # (re)load the model with daemon_ctx via lms
     "daemon_gpu": "",             # "" = LM Studio decides, or off / max / 0.5
-    "daemon_eject": True,         # Clippy unloads all models before launching the daemon
+    "daemon_eject": True,         # Clippy unloads its model before launching the daemon, if the daemon's differs
     "daemon_terminal": "konsole",
     "daemon_workdir": "~",
     "daemon_mcp": "~/.config/clippy/mcp.json:~/.lmstudio/mcp.json",
@@ -88,6 +88,10 @@ DAEMON_DEFAULTS = {
 SKILL_DIRS = [".agents/skills", "~/.config/clippy/skills", "~/.agents/skills", "~/.openclaw/skills",
               "~/.openclaw/workspace/skills", "~/.lmstudio/skills"]
 SKILL_DIRS.append(str(Path(__file__).resolve().parent / "skills"))  # skills bundled with Clippy
+# The kicad-* skills write commands as "$KPY" script.py and "$K" pcb drc ...; give bash those names here.
+if shutil.which("kicad-cli"):
+    os.environ.setdefault("K", shutil.which("kicad-cli"))
+    os.environ.setdefault("KPY", shutil.which("python3") or sys.executable)
 # Read-only tools still ask before touching these.
 DENY = [".ssh", ".gnupg", ".password-store", ".aws", ".kube", ".mozilla", ".pki", ".netrc",
         ".git-credentials", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
@@ -1671,6 +1675,7 @@ class Agent:
         self.log(self.messages[-1])
         tools = self.schemas()
         t_turn, self.n_tools, tokens_out = time.time(), 0, 0
+        seen = {}  # (tool, arguments) -> (times, output): catches a model repeating the same failing call
 
         def summary(steps):
             print(dim(f"  ── done in {fmt_time(time.time() - t_turn)} · {steps} step{'s' * (steps != 1)} · "
@@ -1714,10 +1719,22 @@ class Agent:
                             result = "Error: arguments were not valid JSON; try again."
                         except KeyboardInterrupt:
                             result, stop = "Interrupted by the user.", True
+                    key = (name, call["function"].get("arguments") or "")
+                    times = seen[key][0] + 1 if key in seen and seen[key][1] == result else 1
+                    seen[key] = (times, result)
+                    if times > 1 and not stop:
+                        result += (f"\n[Note: this is call number {times} of exactly this, with the same output. Repeating "
+                                   "it will not change anything. Do something different (read the output above, "
+                                   "check the skill's instructions), or tell the user what is blocking you.]")
                     self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
                     self.log({**self.messages[-1], "name": name})
                 if stop:
                     raise KeyboardInterrupt
+                if any(t >= 3 for t, _ in seen.values()):
+                    print(warn("Stopped: the model made the same call 3 times with the same result (a loop). "
+                               "Give it a hint, or say 'continue' to let it try again."))
+                    self.status = "loop"
+                    return True
             print(warn(f"Stopped after {CFG['daemon_max_steps']} steps. Say 'continue' to keep going."))
             self.status = "max_steps"
             return True
@@ -1766,7 +1783,7 @@ class Agent:
 NOTIFY_LOG = HOME / ".config" / "clippy" / "notify.log"
 NOTIFY_STARTER = HOME / ".config" / "clippy" / "notify.sh"
 NOTIFY_VARS = """  The script gets $1 = status, plus these environment variables:
-    CLIPPY_STATUS      done, max_steps (hit the step limit), empty (blank reply) or error
+    CLIPPY_STATUS      done, max_steps (hit the step limit), loop (repeated the same call), empty (blank reply) or error
     CLIPPY_REPLY       the model's final reply         CLIPPY_PROMPT   what you asked
     CLIPPY_SECONDS     how long it took                CLIPPY_STEPS / CLIPPY_TOOL_CALLS
     CLIPPY_CWD         working folder                  CLIPPY_MODEL

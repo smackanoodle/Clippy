@@ -30,9 +30,10 @@ Use numbers from the part's datasheet when the user has one; the references give
 ## 3. Fast path for a new board: start from a tested example script
 Each script in `examples/` builds a whole board: schematic, board, placement, tracks, pours, ERC and DRC.
 - `led_board.py`: 1x1 inch, 5V header -> 330 ohm -> LED. The simplest pattern.
-- `nfc_tag.py`: NFC tag a phone writes to: ST25DV04KC + generated PCB coil (nfc_coil) + tuning cap, JLC parts with
-  LCSC numbers, a project symbol, antenna tracks with a via and a back-layer crossing, a ground pour kept off the coil.
-To make a board: pick the closest example, then
+- `nfc_tag.py`: NFC tag a phone writes to (ST25DV04KC, JLC parts, coil and tuning cap sized for the board). For
+  any NFC tag request run it directly, no copying: `python3 <this skill>/examples/nfc_tag.py ~/kicad/NAME --size
+  89x51` (mm, or `3.5x2in`; at least 55x33). Don't load kicad-new-project for it.
+For other boards: pick the closest example, then
 1. `mkdir -p ~/kicad/NAME` and copy the example there as `build.py`; read it.
 2. Edit only what differs: parts (`s.add`), wiring (`s.power`, `s.connect`), board size, `b.place`, `b.connect`.
 3. `python3 build.py ~/kicad/NAME`. It must end with `RESULT: DRC errors 0, unconnected 0, schematic mismatches 0`
@@ -56,7 +57,7 @@ Only load the kicad-* skills below when the board needs more than this.
 | Make a symbol or footprint | `kicad-library` |
 
 On this computer (Fedora, KiCad 10), the placeholders in those skills are:
-- `KPY` = `python3` (it can `import pcbnew`). `K` = `kicad-cli`.
+- `$KPY` and `$K` are already set in bash (python3 with pcbnew; kicad-cli).
 - `<scratch>` = `/tmp/clippy-kicad` (run `mkdir -p /tmp/clippy-kicad` first).
 - `<skill dir>` = the folder shown when you load that skill. Stock libraries: `/usr/share/kicad/symbols`, `/usr/share/kicad/footprints`.
 - You cannot see pictures. When a skill makes a PNG or PDF, give the user the path (`xdg-open PATH`) and use
@@ -70,6 +71,8 @@ On this computer (Fedora, KiCad 10), the placeholders in those skills are:
 - Before ordering: `python3 <kicad-check dir>/check.py board.kicad_pcb` (JLC limits) and `kicad-assembly-export`.
 
 ## Rules
+- `sch.py` has no command line (running it only prints its help): write a build.py that imports it, like the examples.
+- If a command fails twice the same way, stop repeating it: read the error and the skill, then change the approach.
 - Don't edit .kicad_sch/.kicad_pcb text by hand; use the kicad-* scripts, or tell the user what to change in KiCad.
 - If KiCad has the file open (a `~NAME.kicad_sch.lck` file exists), ask the user to close it first.
 - Explain at the user's level: short, concrete, with the formula and the numbers you put in.

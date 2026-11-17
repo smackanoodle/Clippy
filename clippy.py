@@ -709,20 +709,38 @@ def ensure_loaded(model):
 
 
 class Unload(QThread):
-    """`lms unload --all`, off the GUI thread."""
+    """`lms unload`, off the GUI thread. No arguments: every model. With `keep`: only the loaded chat models
+    other than `keep` (the daemon's model, which then needn't be loaded again)."""
     result = pyqtSignal(str)
+
+    def __init__(self, keep=None):
+        super().__init__()
+        self.keep = keep
 
     def run(self):
         lms = shutil.which("lms") or str(HOME / ".lmstudio" / "bin" / "lms")
         if not os.path.exists(lms):
             return self.result.emit("Can't find the lms command to unload models.")
         try:
-            r = subprocess.run([lms, "unload", "--all"], capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, timeout=60)
+            if not self.keep:
+                r = subprocess.run([lms, "unload", "--all"], capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL, timeout=60)
+                out = (r.stdout or r.stderr).strip()
+                return self.result.emit(("Unload failed: " if r.returncode else "") +
+                                        (out[:300] or "All models unloaded."))
+            ps = subprocess.run([lms, "ps", "--json"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=30).stdout
+            gone = []
+            for m in json.loads(ps or "[]"):
+                ids = {m.get("identifier"), m.get("modelKey")}
+                if m.get("type", "llm") == "llm" and self.keep not in ids:
+                    subprocess.run([lms, "unload", m["identifier"]], capture_output=True,
+                                   stdin=subprocess.DEVNULL, timeout=60)
+                    gone.append(m["identifier"])
         except Exception as e:
             return self.result.emit(f"Unload failed: {e}")
-        out = (r.stdout or r.stderr).strip()
-        self.result.emit(("Unload failed: " if r.returncode else "") + (out[:300] or "All models unloaded."))
+        self.result.emit("Unloaded " + ", ".join(gone) + " for the daemon's model." if gone else
+                         "Nothing to unload.")
 
 
 class Call(QThread):
@@ -898,7 +916,7 @@ class SettingsDialog(QDialog):
             {True: "on", False: "off"}.get(CFG["daemon_thinking"], "omit")))
         self.d_show_think = QCheckBox("Show the model's reasoning (otherwise a spinner with a token count)")
         self.d_show_think.setChecked(CFG["daemon_show_thinking"])
-        self.d_eject = QCheckBox("Eject Clippy's model (lms unload --all) before launching")
+        self.d_eject = QCheckBox("Eject Clippy's model before launching, if the daemon uses a different one")
         self.d_eject.setChecked(CFG["daemon_eject"])
         self.d_load = QCheckBox("Load the model with the context length above (via lms)")
         self.d_load.setChecked(CFG["daemon_load"])
@@ -1220,7 +1238,7 @@ class Clippy(QWidget):
         self.eject.setStyleSheet("padding: 3px 0px; font-size: 11pt;")
         self.eject.clicked.connect(lambda: self.unload_models())
         self.daemon = QPushButton(">_")
-        self.daemon.setToolTip("Clippy Daemon: eject the model and open Clippy as a terminal agent")
+        self.daemon.setToolTip("Clippy Daemon: open Clippy as a terminal agent")
         self.daemon.setFixedWidth(28)
         self.daemon.setStyleSheet("padding: 3px 0px; font-family: monospace; font-weight: bold;")
         self.daemon.clicked.connect(self.launch_daemon)
@@ -1446,13 +1464,13 @@ class Clippy(QWidget):
         else:
             e.accept()
 
-    def unload_models(self, then=None):
+    def unload_models(self, then=None, keep=None):
         if not self.entry.isEnabled():
             return self.say("System", "Busy with a request; try unloading when it finishes.")
         self.eject.setEnabled(False)
         self.daemon.setEnabled(False)
-        self.say("System", "Unloading all models...")
-        job = Unload()
+        self.say("System", "Unloading models..." if keep else "Unloading all models...")
+        job = Unload(keep)
         self.workers.append(job)
 
         def done(msg):
@@ -1468,12 +1486,14 @@ class Clippy(QWidget):
         job.start()
 
     def launch_daemon(self):
-        """Eject Clippy's model (so the daemon can load its own, with its own context size)
-        and open Clippy Daemon in a terminal."""
+        """Open Clippy Daemon in a terminal. If the daemon is set to a different model than Clippy's, eject
+        Clippy's model first so the two don't both sit in memory; the same model stays loaded and is reused."""
         if not self.entry.isEnabled():
             return self.say("System", "Busy with a request; try again when it finishes.")
-        if CFG["daemon_eject"]:
-            self.unload_models(then=self.open_daemon_terminal)
+        daemon_model = str(CFG.get("daemon_model") or "").strip()
+        LOADED.clear()  # the daemon may reload the model with its own context size; force-load again after
+        if CFG["daemon_eject"] and daemon_model and daemon_model != CFG["model"].strip():
+            self.unload_models(then=self.open_daemon_terminal, keep=daemon_model)
         else:
             self.open_daemon_terminal()
 

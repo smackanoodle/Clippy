@@ -6,8 +6,12 @@ nfc_coil.py + a 0402 C0G tuning capacitor, and an optional I2C header (SDA, SCL,
 can read what the phone wrote. Draws the schematic, generates the coil footprint, makes the board, places, routes
 (custom antenna traces), pours ground away from the coil, and runs ERC + DRC. Tested with KiCad 10.
 
-Run: python3 nfc_tag.py ~/kicad/nfc_tag     Then order: kicad-fab-export + kicad-assembly-export skills.
+Run: python3 nfc_tag.py ~/kicad/nfc_tag [--size 89x51] [--coil 60x43]
+  --size: board size in mm (or inches: 3.5x2in), default 64x33, at least 55x33. The chip area takes the left 21 mm.
+  --coil: coil size in mm; default fills the rest of the board (bigger coil = longer read range).
+Then order: kicad-fab-export + kicad-assembly-export skills.
 Parts were chosen with jlc_parts.py; re-check stock before ordering."""
+import argparse
 import os
 import subprocess
 import sys
@@ -25,18 +29,48 @@ else:
 from sch import Schematic  # noqa: E402
 import board  # noqa: E402
 
-out = Path(sys.argv[1] if len(sys.argv) > 1 else ".").expanduser()
+def size(text):
+    t = text.lower().replace(" ", "").replace("mm", "")
+    k = 25.4 if t.endswith(("in", '"')) else 1
+    w, h = t.rstrip('in"').split("x")
+    return round(float(w) * k, 2), round(float(h) * k, 2)
+
+
+ap = argparse.ArgumentParser(description="NFC tag board (ST25DV04KC + PCB coil)")
+ap.add_argument("folder", nargs="?", default=".")
+ap.add_argument("--size", type=size, default=(64, 33), help="board WxH in mm, or e.g. 3.5x2in")
+ap.add_argument("--coil", type=size, help="coil WxH in mm (default: fill the board right of the chip)")
+opt = ap.parse_args()
+W, H = opt.size
+if W < 55 or H < 33:
+    sys.exit(f"Board {W}x{H} mm is too small: the chip area needs 21 mm and the coil needs at least ~31x25 mm; use at least 55x33")
+COIL_W, COIL_H = opt.coil or (W - 24, H - 8)
+if COIL_W > W - 24 or COIL_H > H - 8:
+    sys.exit(f"Coil {COIL_W}x{COIL_H} doesn't fit: on a {W}x{H} board the most is {W - 24}x{H - 8} mm")
+out = Path(opt.folder).expanduser()
 out.mkdir(parents=True, exist_ok=True)
 os.chdir(out)
 if Path(f"{NAME}.kicad_sch").exists():
     sys.exit(f"{out}/{NAME}.kicad_sch already exists; pick another folder or delete it first")
 
 # ---- 1. antenna: 28.5 pF inside the chip -> 4.83 uH for 13.56 MHz. The script picks the turns and the tuning cap.
-COIL_W, COIL_H = 40, 25
 subprocess.run([sys.executable, str(HERE / "nfc_coil.py"),
                 f'{{"out": "NFC.pretty", "width": {COIL_W}, "height": {COIL_H}, "ic_cap_pF": 28.5}}'], check=True)
 Path("fp-lib-table").write_text('(fp_lib_table\n  (version 7)\n  (lib (name "NFC")(type "KiCad")'
                                 '(uri "${KIPRJMOD}/NFC.pretty")(options "")(descr "Project footprints"))\n)\n')
+# Tuning capacitor: the JLC library's C0G 0402 value at or just below what the coil needs (less C = tuned a little
+# high, which hands and the phone then pull down). Under ~1 pF: leave the pads empty.
+sys.path.insert(0, str(HERE))
+import nfc_coil  # noqa: E402
+import jlc_parts  # noqa: E402
+need = nfc_coil.design({"width": COIL_W, "height": COIL_H, "ic_cap_pF": 28.5})["c_ext"] * 1e12
+CAP = None
+if need >= 0.9:
+    for v in (1, 1.5, 2.2, 3.3, 4.7, 6.8, 10, 12, 15, 18, 22, 27, 33, 47):
+        hit = jlc_parts.local(f"{v:g}pF 0402", 1)
+        if v <= need * 1.05 and hit and "C0G" in hit[0].get("Description", ""):
+            CAP = (f"{v:g}pF", hit[0]["LCSC"], hit[0].get("Part", ""))
+print(f"Tuning capacitor: {need:.1f} pF needed -> " + (f"{CAP[0]} ({CAP[1]})" if CAP else "none fitted (pads only)"))
 
 # The stock symbol is drawn for the DFN package and has a pin 9 (its exposed pad). The SO-8 part has no pad 9,
 # so make a project copy of the symbol without it, named for the real part.
@@ -62,17 +96,20 @@ Path("sym-lib-table").write_text('(sym_lib_table\n  (version 7)\n  (lib (name "N
                                  '(uri "${KIPRJMOD}/NFC.kicad_sym")(options "")(descr "Project symbols"))\n)\n')
 
 # ---- 2. schematic (the board file comes first so ERC can find the project's coil footprint library)
-W, H = 64, 33
-board.new_board(f"{NAME}.kicad_pcb", W, H)  # outline (100,100)-(164,133)
+board.new_board(f"{NAME}.kicad_pcb", W, H)  # outline (100,100)-(100+W,100+H)
 board.set_rules(f"{NAME}.kicad_pro")
 s = Schematic.new(f"{NAME}.kicad_sch", title="NFC tag (ST25DV04KC)", date="2026-11-16")
 s.add("NFC:ST25DV04KC-IE6S3", "U1", (101.6, 88.9), value="ST25DV04KC-IE6S3",
       footprint="Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",  # SO-8 pinout = the stock symbol's (datasheet DS13519 fig. 2)
       fields={"LCSC": "C3304276", "MPN": "ST25DV04KC-IE6S3", "Manufacturer": "STMicroelectronics"})
-s.add("Device:Antenna_Loop", "AE1", (144.78, 88.9), value="NFC coil ~4.2uH", footprint="NFC:NFC_Coil",
+s.add("Device:Antenna_Loop", "AE1", (144.78, 88.9), value=f"NFC coil {COIL_W:g}x{COIL_H:g}mm", footprint="NFC:NFC_Coil",
       in_bom=False, in_pos=False)  # copper on the board, not a part to buy
-s.add("Device:C", "C1", (129.54, 91.44), value="3.9pF", footprint="Capacitor_SMD:C_0402_1005Metric",
-      fields={"LCSC": "C1566", "MPN": "0402CG3R9C500NT", "Note": "C0G tuning cap; trim value after testing"})
+if CAP:
+    s.add("Device:C", "C1", (129.54, 91.44), value=CAP[0], footprint="Capacitor_SMD:C_0402_1005Metric",
+          fields={"LCSC": CAP[1], "MPN": CAP[2], "Note": "C0G tuning cap; trim value after testing"})
+else:  # pads for trimming later; not assembled
+    s.add("Device:C", "C1", (129.54, 91.44), value="DNP", footprint="Capacitor_SMD:C_0402_1005Metric",
+          in_bom=False, in_pos=False, fields={"Note": "C0G tuning cap pads; fit one if the tag tunes high"})
 s.add("Device:C", "C2", (88.9, 76.2), value="100nF", footprint="Capacitor_SMD:C_0402_1005Metric",
       fields={"LCSC": "C1525", "MPN": "CL05B104KO5NNNC"})
 s.add("Connector_Generic:Conn_01x04", "J1", (45.72, 91.44), value="SDA SCL VCC GND", mirror="y",
@@ -126,7 +163,7 @@ b.track("VCC", [("C2", "1"), (vcc_x, b.pads("C2")["1"][1]), (vcc_x, b.pads("J1")
 b.gnd_via("C2", "2", dx=1.0, dy=0)
 b.gnd_via("U1", "4", dx=1.2, dy=0)
 # ground pour on the back, only under the chip area: copper near the coil would detune it
-b.zone("GND", ["B.Cu"], outline=[(100.5, 100.5), (116.2, 100.5), (116.2, 132.5), (100.5, 132.5)], pads="solid")
+b.zone("GND", ["B.Cu"], outline=[(100.5, 100.5), (116.2, 100.5), (116.2, 99.5 + H), (100.5, 99.5 + H)], pads="solid")
 b.text("NFC", 108, 104)
 rep = b.save()
 errors = [v for v in rep["violations"] if v["severity"] == "error"]
