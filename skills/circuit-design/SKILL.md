@@ -26,7 +26,16 @@ Use the read tool on these files in this skill's `references/` folder (each one 
 - `pcb-layout.md`: track width vs current, ground planes, placement, high-speed signals, heat, mains clearances
 Use numbers from the part's datasheet when the user has one; the references give typical values.
 
-## 3. Then the KiCad work: load the matching skill
+## 3. Fast path for a small new board (a few parts): ONE script
+`examples/led_board.py` in this skill's folder is a tested script that builds a whole 1x1 inch board (5V header ->
+330 ohm -> LED): schematic, board, placement, tracks, ground pour, ERC and DRC. To make a similar board:
+1. `mkdir -p ~/kicad/NAME` and copy the example there as `build.py`; read it.
+2. Edit only what differs: parts (`s.add`), wiring (`s.power`, `s.connect`), board size, `b.place`, `b.connect`.
+3. `python3 build.py ~/kicad/NAME`. It must end with `RESULT: DRC errors 0, unconnected 0, schematic mismatches 0`
+   and ERC 0. If not, fix build.py, delete the folder's KiCad files, and run it again.
+Only load the kicad-* skills below when the board needs more than this.
+
+## 4. Bigger work: load the matching skill
 | Task | Load |
 |---|---|
 | New project or board | `kicad-new-project`, then `kicad-schematic` |
@@ -48,7 +57,7 @@ On this computer (Fedora, KiCad 10), the placeholders in those skills are:
 - You cannot see pictures. When a skill makes a PNG or PDF, give the user the path (`xdg-open PATH`) and use
   text output (pin lists, nets, ERC/DRC) for your own checks.
 
-## 4. Quick look at an existing project (tools this skill added)
+## 5. Quick look at an existing project (tools this skill added)
 - `kicad_overview`: parts list, board size, and likely mistakes. `kicad_check`: ERC + DRC summary.
 - `kicad_nets`: what a part (`part: "U1"`) or a net (`net: "VCC"`) connects to. Check a suspicion here before claiming it.
 

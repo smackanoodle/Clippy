@@ -108,6 +108,7 @@ Everything lives in `~/.config/clippy/`:
 | `mcp.json` | MCP servers: `{"mcpServers": {"name": {"command": "...", "args": [...]}}}` |
 | `clippy_daemon.png` | The daemon's pixel-art mascot (edit freely) |
 | `notify.sh` / `notify.log` | The `/notify` script and its output |
+| `sessions/` | A log of each Clippy Daemon session (the newest 30), for finding out what went wrong |
 
 The sandbox's data lives in `/var/tmp/clippy-sandbox-$UID`. It has to be outside `$HOME` because overlayfs won't stack a folder on top of itself.
 

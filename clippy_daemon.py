@@ -50,6 +50,7 @@ from pathlib import Path
 HOME = Path.home()
 CONFIG = HOME / ".config" / "clippy" / "settings.json"
 HISTORY = HOME / ".config" / "clippy" / "daemon_history"
+SESSIONS = HOME / ".config" / "clippy" / "sessions"  # a JSONL log per session, for finding out what went wrong
 SPEEDS = HOME / ".config" / "clippy" / "daemon_speeds.json"  # learned prompt-reading speed per model
 
 # Defaults for the daemon_* settings. clippy.py imports this so both programs agree.
@@ -1214,6 +1215,8 @@ class Agent:
         self.tools = Tools(self)
         self.always = set()   # tools approved for the whole session
         self.skill_tools = {}  # tools added by skills loaded in this conversation
+        self.earlier = []      # requests trimmed out of the context, still listed in the system prompt
+        self.log_file = None
         self.n_tools = 0
         self.reset()
 
@@ -1228,12 +1231,30 @@ class Agent:
             if p.is_file():
                 text += f"\n\nProject instructions from {p}:\n" + clip(p.read_text(errors="replace"), 4000)
                 break
+        if getattr(self, "earlier", None):
+            text += ("\n\nEarlier in this conversation (trimmed to save space; reload a skill if you need its "
+                     "instructions again):\n" + "\n".join("- " + e for e in self.earlier[-4:]))
         return text + (SANDBOX_NOTE if self.sandbox else "")
 
     def reset(self):
+        self.earlier = []
         self.messages = [{"role": "system", "content": self.system_prompt()}]
         self.skill_tools = {}
         self.last_est = 0
+        self.log({"event": "new conversation", "model": self.model, "cwd": self.cwd})
+
+    def log(self, entry):
+        """Append to this session's log in ~/.config/clippy/sessions (keeps the newest 30 sessions)."""
+        try:
+            if self.log_file is None:
+                SESSIONS.mkdir(parents=True, exist_ok=True)
+                for old in sorted(SESSIONS.glob("*.jsonl"))[:-29]:
+                    old.unlink()
+                self.log_file = SESSIONS / (datetime.now().strftime("%Y%m%d-%H%M%S") + ".jsonl")
+            with open(self.log_file, "a") as f:
+                f.write(json.dumps({"t": datetime.now().strftime("%H:%M:%S"), **entry}) + "\n")
+        except OSError:
+            pass
 
     def schemas(self):
         out = [{"type": "function", "function": {"name": n, "description": d,
@@ -1257,27 +1278,44 @@ class Agent:
         return len(json.dumps(obj)) // 3
 
     def compact(self, tools):
-        base = self.estimate(tools)
-        if base + self.estimate(self.messages) <= self.budget():
+        base, budget = self.estimate(tools), self.budget()
+        size = lambda: base + self.estimate(self.messages)
+        if size() <= budget:
             return
-        # 1) shrink old tool results (all but the latest 2)
-        tool_idx = [i for i, m in enumerate(self.messages) if m["role"] == "tool"]
-        for i in tool_idx[:-2]:
-            if len(self.messages[i]["content"]) > 400:
-                self.messages[i]["content"] = clip(self.messages[i]["content"], 400)
-        # 2) drop whole old turns, keeping the system prompt and the current turn
-        while base + self.estimate(self.messages) > self.budget():
+        # Every trim changes the start of the prompt, and LM Studio then re-reads ALL of it (minutes on a CPU).
+        # So trim well below the limit, letting the next several steps reuse LM Studio's cache.
+        target, before = int(budget * 0.7), size()
+        skill_ids = {tc["id"] for m in self.messages if m["role"] == "assistant"
+                     for tc in m.get("tool_calls") or [] if tc["function"]["name"] == "skill"}
+        tools_ = [m for m in self.messages if m["role"] == "tool"]
+        # 1) shrink old tool results (all but the latest 2), but keep loaded skill instructions
+        for m in tools_[:-2]:
+            if m.get("tool_call_id") not in skill_ids and len(m["content"]) > 400:
+                m["content"] = clip(m["content"], 400)
+        # 2) drop whole old turns, keeping the system prompt and the current turn, and remember what they asked
+        while size() > target:
             users = [i for i, m in enumerate(self.messages) if m["role"] == "user"]
             if len(users) < 2:
                 break
+            turn = self.messages[users[0]:users[1]]
+            skills = [json.loads(tc["function"].get("arguments") or "{}").get("name", "?") for m in turn
+                      if m["role"] == "assistant" for tc in m.get("tool_calls") or [] if tc["function"]["name"] == "skill"]
+            self.earlier.append(f"I asked: {clip(str(turn[0]['content']), 300)}" +
+                                (f" (skills loaded: {', '.join(skills)})" if skills else ""))
             del self.messages[users[0]:users[1]]
-            self.last_est = 0
-        # 3) still too big: squeeze this turn's tool results too
-        if base + self.estimate(self.messages) > self.budget():
+        self.messages[0]["content"] = self.system_prompt()
+        # 3) still too big: squeeze this turn's tool results too, then skill instructions as a last resort
+        if size() > target:
             for m in self.messages:
-                if m["role"] == "tool" and len(m["content"]) > 1200:
+                if m["role"] == "tool" and m.get("tool_call_id") not in skill_ids and len(m["content"]) > 1200:
                     m["content"] = clip(m["content"], 1200)
-            info("[context is nearly full; older output was trimmed. /reset starts fresh]")
+        if size() > budget:
+            for m in self.messages:
+                if m["role"] == "tool" and len(m["content"]) > 2500:
+                    m["content"] = clip(m["content"], 2500)
+        info(f"[context was nearly full: trimmed older output ({fmt_num(before)} -> {fmt_num(size())} tokens). "
+             "/reset starts fresh]")
+        self.log({"event": "compacted", "from": before, "to": size()})
         self.last_est = 0  # the start of the prompt changed, so LM Studio re-reads all of it
 
     # ---- model call
@@ -1538,6 +1576,7 @@ class Agent:
         checkpoint = len(self.messages)
         self.messages[0]["content"] = self.system_prompt()  # cwd may have changed
         self.messages.append({"role": "user", "content": text})
+        self.log(self.messages[-1])
         tools = self.schemas()
         t_turn, self.n_tools, tokens_out = time.time(), 0, 0
 
@@ -1563,6 +1602,7 @@ class Agent:
                     self.status = "empty"
                     return False
                 self.messages.append(msg)
+                self.log(msg)
                 if not msg.get("tool_calls"):
                     summary(step)
                     self.status = "done"
@@ -1583,6 +1623,7 @@ class Agent:
                         except KeyboardInterrupt:
                             result, stop = "Interrupted by the user.", True
                     self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+                    self.log({**self.messages[-1], "name": name})
                 if stop:
                     raise KeyboardInterrupt
             print(warn(f"Stopped after {CFG['daemon_max_steps']} steps. Say 'continue' to keep going."))
