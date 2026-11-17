@@ -1,0 +1,69 @@
+{
+  "tools": [
+    {
+      "name": "pdf_find",
+      "description": "Search every PDF in a folder (or one PDF) for words. Returns file | page | matching line, best first. Use it to find which datasheet and page has something.",
+      "command": ["python3", "{skill}/pdf_tool.py", "find"],
+      "readOnly": true,
+      "timeout": 300,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "description": "Words to find, e.g. 'dropout voltage' or a part number. Put an exact phrase in \"quotes\""},
+          "folder": {"type": "string", "description": "Folder of PDFs (searched with subfolders) or one PDF file. Default: the PDF folder"},
+          "limit": {"type": "integer", "description": "Max results (default 15)"}
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "pdf_read",
+      "description": "Read the text of PDF pages (tables keep their columns). Give pages, or a query to get the best page for it. Also lists the graphs on those pages, which you cannot read.",
+      "command": ["python3", "{skill}/pdf_tool.py", "read"],
+      "readOnly": true,
+      "timeout": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string", "description": "PDF path (a bare file name is looked up in the PDF folder)"},
+          "pages": {"type": "string", "description": "Pages, e.g. '8' or '8-9' or '2,5'"},
+          "query": {"type": "string", "description": "Instead of pages: a heading or words, e.g. 'Electrical Characteristics'"}
+        },
+        "required": ["file"]
+      }
+    },
+    {
+      "name": "pdf_figures",
+      "description": "List a PDF's graphs/figures (or tables) with page numbers and captions, e.g. 'Figure 6-14 | Ripple Rejection vs Frequency'. Use query to filter.",
+      "command": ["python3", "{skill}/pdf_tool.py", "figures"],
+      "readOnly": true,
+      "timeout": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string", "description": "PDF path"},
+          "query": {"type": "string", "description": "Words in the caption, e.g. 'ripple frequency'"},
+          "kind": {"type": "string", "enum": ["figure", "table", "all"], "description": "Default figure"}
+        },
+        "required": ["file"]
+      }
+    },
+    {
+      "name": "pdf_show",
+      "description": "Open a PDF on the user's screen at a graph/figure (highlighting its caption) or at a page, so the user can look at it. Use this for any graph, curve, chart, diagram or drawing.",
+      "command": ["python3", "{skill}/pdf_tool.py", "show"],
+      "readOnly": true,
+      "host": true,
+      "timeout": 60,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string", "description": "PDF path"},
+          "figure": {"type": "string", "description": "Figure number ('6-14') or caption words ('ripple rejection vs frequency')"},
+          "page": {"type": "integer", "description": "Page to open instead of a figure"}
+        },
+        "required": ["file"]
+      }
+    }
+  ]
+}

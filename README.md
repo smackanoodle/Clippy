@@ -31,13 +31,26 @@ python3 clippy_daemon.py -p "task"             # one-shot (scripts/cron); add --
 git diff | python3 clippy_daemon.py -p "write a commit message for this"
 ```
 
-- **Tools:** `bash`, `read`, `write`, `edit`, `glob`, `grep`, plus any **MCP servers** from standard `mcp.json` files (stdio or HTTP).
+- **Tools:** `bash`, `read`, `write`, `edit`, `glob`, `grep`, `web_search`, `web_fetch`, plus any **MCP servers** from standard `mcp.json` files (stdio or HTTP).
 - **Skills:** standard [Agent Skills](https://agentskills.io) folders (`<name>/SKILL.md`), the same format used by OpenClaw, Claude Code and LM Studio. It looks in `./.agents/skills`, `~/.config/clippy/skills`, `~/.agents/skills`, `~/.openclaw/skills` and `~/.lmstudio/skills`, plus the `skills/` folder that ships with Clippy.
 - **Listed, hidden or off:** every skill is *listed* (named in each prompt), *hidden* (costs nothing in the prompt, but loadable by exact name, e.g. when another skill points to it) or *off*. Set this in Clippy → Settings → Daemon Skills, with `/skills hide|show|off|reset NAME`, or with the `daemon_skills_hidden` pattern (default `kicad-*`). Skill folders and these settings are rescanned at every request, so new skills appear without a restart.
-- **Skill tools:** a skill can include a `tools.json`. Its tools are only offered to the model after it loads that skill, so they cost no prompt space until they're needed. Each tool runs a command with its arguments as one JSON argument; `readOnly` tools run without asking, and the rest follow the approval mode and the sandbox like `bash`.
+- **Skill tools:** a skill can include a `tools.json`. Its tools are only offered to the model after it loads that skill, so they cost no prompt space until they're needed. Each tool runs a command with its arguments as one JSON argument; `readOnly` tools run without asking, and the rest follow the approval mode and the sandbox like `bash`. A `readOnly` tool with `"host": true` runs outside the sandbox (for tools that open a window for you); it gets `$CLIPPY_SANDBOX_UPPER` to find files that only exist in the sandbox.
 - **`AGENTS.md` / `CLAUDE.md`** in the working folder are added to the instructions.
 - **Approvals:** `ask`, `auto-edit` or `yolo`. At any prompt you can also type feedback instead of yes/no.
 - Live status line with timers, tokens/s and a context-usage bar. The conversation is compacted automatically when it gets long.
+
+### Web and datasheets (research skill)
+
+`web_search` and `web_fetch` are always available and run without asking. Search uses DuckDuckGo and falls back to Bing when DuckDuckGo rate-limits; set `daemon_search_url` (Settings → Clippy Daemon → Web search server) to use a SearXNG server instead. `web_fetch` returns a page's readable text in parts (`start`), or only the lines and links that mention something (`find`). A PDF link is downloaded into the PDF folder (`daemon_pdf_dir`, default `~/Documents/Datasheets`).
+
+The bundled **`research`** skill adds four read-only PDF tools that need poppler (`pdftotext`):
+
+- `pdf_find`: searches every PDF in a folder (your datasheet folder, or any folder you name in the request) and returns file, page and matching line.
+- `pdf_read`: the text of the pages you name, or of the best page for a heading like "Electrical Characteristics". Tables keep their columns.
+- `pdf_figures`: lists graphs and tables with page and caption ("p11 | Figure 6-14 | Ripple Rejection vs Frequency").
+- `pdf_show`: opens the PDF on your screen at that figure, with its caption highlighted (Okular, else Evince, zathura or `xdg-open`).
+
+A text-only local model can't read graphs, so the skill tells it to open them for you with `pdf_show` and never to make up values from a curve.
 
 ### Electronics and KiCad
 

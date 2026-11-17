@@ -945,6 +945,11 @@ class SettingsDialog(QDialog):
         self.d_notify.setToolTip("Script run after each request finishes. It gets CLIPPY_STATUS, CLIPPY_REPLY,\n"
                                  "CLIPPY_SECONDS and more as environment variables. /notify in the daemon\n"
                                  "can write a starter script (desktop notification + sound) and test it.")
+        self.d_pdf_dir = QLineEdit(CFG.get("daemon_pdf_dir") or "~/Documents/Datasheets")
+        self.d_pdf_dir.setToolTip("Where web_fetch saves downloaded PDFs, and the default folder the research\n"
+                                  "skill's pdf tools search. You can name another folder in a request.")
+        self.d_search = QLineEdit(CFG.get("daemon_search_url", ""))
+        self.d_search.setPlaceholderText("blank = DuckDuckGo, then Bing; or a SearXNG address")
         self.d_skills.setToolTip("Always searched: ./.agents/skills, ~/.config/clippy/skills, ~/.agents/skills,\n"
                                  "~/.openclaw/skills, ~/.openclaw/workspace/skills, ~/.lmstudio/skills")
         for label, w in (("Model", self.d_model), ("Server address", self.d_base),
@@ -957,7 +962,8 @@ class SettingsDialog(QDialog):
                          ("Sandbox", self.d_sandbox), ("", self.d_sb_net), ("", self.d_sb_auto),
                          ("Terminal", self.d_term), ("Start folder", self.d_workdir),
                          ("MCP config files", self.d_mcp), ("Extra skill folders", self.d_skills),
-                         ("Run after each request", self.d_notify)):
+                         ("Run after each request", self.d_notify),
+                         ("PDF / datasheet folder", self.d_pdf_dir), ("Web search server", self.d_search)):
             form.addRow(label, w)
         return page
 
@@ -1071,7 +1077,9 @@ class SettingsDialog(QDialog):
                        daemon_terminal=self.d_term.text().strip() or DEFAULTS["daemon_terminal"],
                        daemon_workdir=self.d_workdir.text().strip() or "~",
                        daemon_mcp=self.d_mcp.text().strip(), daemon_skill_dirs=self.d_skills.text().strip(),
-                       daemon_notify=self.d_notify.text().strip())
+                       daemon_notify=self.d_notify.text().strip(),
+                       daemon_pdf_dir=self.d_pdf_dir.text().strip() or "~/Documents/Datasheets",
+                       daemon_search_url=self.d_search.text().strip())
             if find_skills:
                 self.harvest_skills()
                 CFG.update(daemon_skills_hidden=self.s_patterns.text().strip(), daemon_skills=dict(self.s_over))
