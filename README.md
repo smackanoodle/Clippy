@@ -42,6 +42,10 @@ git diff | python3 clippy_daemon.py -p "write a commit message for this"
 
 The bundled **`circuit-design`** skill is the starting point for circuit work: it checks a requested circuit for things that would break (an LED with no resistor, shorts, overvoltage) before building it, carries short reference notes from Ohm's law up to PCB layout and signal integrity, and adds three read-only tools (`kicad_overview`, `kicad_check`, `kicad_nets`). It needs KiCad 8+ (`kicad-cli`).
 
+It also has tools for **JLCPCB parts** (`jlc_parts`: JLC's Basic/Preferred parts from the [JLCPCB KiCad Library](https://github.com/CDFER/JLCPCB-Kicad-Library) offline, plus the live catalogue through [jlcsearch](https://jlcsearch.tscircuit.com)) and **NFC coil antennas** (`nfc_coil`: computes the turns and tuning capacitor for a tag chip and writes a KiCad footprint). Tested example scripts in `skills/circuit-design/examples/` build complete boards: a 5V LED board and a phone-writable NFC tag (ST25DV04KC), both clean on ERC, DRC and JLC's limits.
+
+To install the JLCPCB library where KiCad and the tool expect it (or use KiCad's Plugin and Content Manager), unzip a [release](https://github.com/CDFER/JLCPCB-Kicad-Library/releases) so that `symbols/`, `footprints/` and `3dmodels/` land in `~/.local/share/kicad/10.0/3rdparty/<folder>/com_github_CDFER_JLCPCB-Kicad-Library`, add the libraries to KiCad's symbol and footprint tables as `PCM_JLCPCB-*` / `PCM_JLCPCB`, and set `KICAD8_3RD_PARTY` to `~/.local/share/kicad/10.0/3rdparty` (its 3D models use that variable).
+
 For drawing schematics, routing boards and fab exports it hands off to [roccoagain/kicad-agent-skills](https://github.com/roccoagain/kicad-agent-skills) (MIT, KiCad 10), installed separately:
 
 ```sh

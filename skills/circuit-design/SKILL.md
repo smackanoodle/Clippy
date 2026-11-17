@@ -24,15 +24,20 @@ Use the read tool on these files in this skill's `references/` folder (each one 
 - `power.md`: regulators (heat!), buck/boost, decoupling, batteries, USB power, reverse-polarity and fuses
 - `interfaces.md`: logic levels, MCU pin limits, I2C/SPI/UART/USB, ADC inputs, ESD protection on connectors
 - `pcb-layout.md`: track width vs current, ground planes, placement, high-speed signals, heat, mains clearances
+- `nfc-rf.md`: NFC tags and coil antennas (tuning, keep-outs, testing with a phone), RF modules and antennas
 Use numbers from the part's datasheet when the user has one; the references give typical values.
 
-## 3. Fast path for a small new board (a few parts): ONE script
-`examples/led_board.py` in this skill's folder is a tested script that builds a whole 1x1 inch board (5V header ->
-330 ohm -> LED): schematic, board, placement, tracks, ground pour, ERC and DRC. To make a similar board:
+## 3. Fast path for a new board: start from a tested example script
+Each script in `examples/` builds a whole board: schematic, board, placement, tracks, pours, ERC and DRC.
+- `led_board.py`: 1x1 inch, 5V header -> 330 ohm -> LED. The simplest pattern.
+- `nfc_tag.py`: NFC tag a phone writes to: ST25DV04KC + generated PCB coil (nfc_coil) + tuning cap, JLC parts with
+  LCSC numbers, a project symbol, antenna tracks with a via and a back-layer crossing, a ground pour kept off the coil.
+To make a board: pick the closest example, then
 1. `mkdir -p ~/kicad/NAME` and copy the example there as `build.py`; read it.
 2. Edit only what differs: parts (`s.add`), wiring (`s.power`, `s.connect`), board size, `b.place`, `b.connect`.
 3. `python3 build.py ~/kicad/NAME`. It must end with `RESULT: DRC errors 0, unconnected 0, schematic mismatches 0`
    and ERC 0. If not, fix build.py, delete the folder's KiCad files, and run it again.
+Choose parts with `jlc_parts` first (Basic parts have no setup fee) and paste its `s.add(...)` line.
 Only load the kicad-* skills below when the board needs more than this.
 
 ## 4. Bigger work: load the matching skill
@@ -57,9 +62,12 @@ On this computer (Fedora, KiCad 10), the placeholders in those skills are:
 - You cannot see pictures. When a skill makes a PNG or PDF, give the user the path (`xdg-open PATH`) and use
   text output (pin lists, nets, ERC/DRC) for your own checks.
 
-## 5. Quick look at an existing project (tools this skill added)
+## 5. Tools this skill added
+- `jlc_parts`: JLC parts with LCSC numbers, stock, price, Basic/Extended, and a ready `s.add(...)` line.
+- `nfc_coil`: designs an NFC coil antenna for a tag chip and writes its footprint (read `nfc-rf.md` first).
 - `kicad_overview`: parts list, board size, and likely mistakes. `kicad_check`: ERC + DRC summary.
 - `kicad_nets`: what a part (`part: "U1"`) or a net (`net: "VCC"`) connects to. Check a suspicion here before claiming it.
+- Before ordering: `python3 <kicad-check dir>/check.py board.kicad_pcb` (JLC limits) and `kicad-assembly-export`.
 
 ## Rules
 - Don't edit .kicad_sch/.kicad_pcb text by hand; use the kicad-* scripts, or tell the user what to change in KiCad.

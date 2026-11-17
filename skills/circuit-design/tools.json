@@ -87,6 +87,87 @@
           "path"
         ]
       }
+    },
+    {
+      "name": "jlc_parts",
+      "description": "Find JLCPCB/LCSC parts: JLC Basic/Preferred parts first (KiCad's JLCPCB library, no setup fee), then the live JLC catalogue. Returns LCSC numbers, stock, price and a ready s.add(...) line with footprint and LCSC fields.",
+      "command": [
+        "python3",
+        "{skill}/jlc_parts.py"
+      ],
+      "readOnly": true,
+      "timeout": 60,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Value + package or part number, e.g. '100nF 0402', '4.7k 0603', 'AMS1117', 'C1525'"
+          },
+          "online": {
+            "type": "boolean",
+            "description": "Search the live catalogue even if the library has matches"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Max results (default 12)"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "nfc_coil",
+      "description": "Design a 13.56 MHz NFC PCB coil antenna for a tag chip: picks the turns for its tuning capacitance, says what tuning capacitor to fit, and writes a KiCad net-tie footprint (.kicad_mod). Use check=true to only see the numbers.",
+      "command": [
+        "python3",
+        "{skill}/nfc_coil.py"
+      ],
+      "readOnly": false,
+      "timeout": 60,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "out": {
+            "type": "string",
+            "description": "Footprint library folder to write, e.g. ~/kicad/tag/NFC.pretty"
+          },
+          "width": {
+            "type": "number",
+            "description": "Coil outer width, mm"
+          },
+          "height": {
+            "type": "number",
+            "description": "Coil outer height, mm"
+          },
+          "ic_cap_pF": {
+            "type": "number",
+            "description": "Chip's internal tuning capacitance from its datasheet (ST25DV 28.5, NTAG21x 50)"
+          },
+          "trace": {
+            "type": "number",
+            "description": "Track width mm (default 0.3)"
+          },
+          "gap": {
+            "type": "number",
+            "description": "Gap between turns mm (default 0.3)"
+          },
+          "turns": {
+            "type": "integer",
+            "description": "Force a number of turns"
+          },
+          "check": {
+            "type": "boolean",
+            "description": "Only print the design"
+          }
+        },
+        "required": [
+          "width",
+          "height"
+        ]
+      }
     }
   ]
 }
