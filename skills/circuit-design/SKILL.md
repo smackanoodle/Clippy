@@ -30,9 +30,8 @@ Use numbers from the part's datasheet when the user has one; the references give
 ## 3. Fast path for a new board: start from a tested example script
 Each script in `examples/` builds a whole board: schematic, board, placement, tracks, pours, ERC and DRC.
 - `led_board.py`: 1x1 inch, 5V header -> 330 ohm -> LED. The simplest pattern.
-- `nfc_tag.py`: NFC tag a phone writes to (ST25DV04KC, JLC parts, coil and tuning cap sized for the board). For
-  any NFC tag request run it directly, no copying: `python3 <this skill>/examples/nfc_tag.py ~/kicad/NAME --size
-  89x51` (mm, or `3.5x2in`; at least 55x33). Don't load kicad-new-project for it.
+- `nfc_tag.py`: NFC tag a phone writes to (ST25DV04KC, JLC parts, coil and tuning cap sized for the board).  For
+  ANY NFC tag request call the `nfc_tag_board` tool (folder, size like `3.5x2in`). Never write your own script for it.
 For other boards: pick the closest example, then
 1. `mkdir -p ~/kicad/NAME` and copy the example there as `build.py`; read it.
 2. Edit only what differs: parts (`s.add`), wiring (`s.power`, `s.connect`), board size, `b.place`, `b.connect`.
@@ -64,6 +63,7 @@ On this computer (Fedora, KiCad 10), the placeholders in those skills are:
   text output (pin lists, nets, ERC/DRC) for your own checks.
 
 ## 5. Tools this skill added
+- `nfc_tag_board`: builds a whole NFC tag board (chip, coil, cap, JLC parts, routing, ERC/DRC) in one call.
 - `jlc_parts`: JLC parts with LCSC numbers, stock, price, Basic/Extended, and a ready `s.add(...)` line.
 - `nfc_coil`: designs an NFC coil antenna for a tag chip and writes its footprint (read `nfc-rf.md` first).
 - `kicad_overview`: parts list, board size, and likely mistakes. `kicad_check`: ERC + DRC summary.

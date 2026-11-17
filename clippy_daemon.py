@@ -2041,6 +2041,19 @@ def banner(agent):
     return "\n" + "\n".join(rows) + "\n"
 
 
+def pasted_rest():
+    """A multi-line paste arrives as several lines at once; gather the ones already waiting so the paste is one
+    request, not one request per line."""
+    import select
+    rest = []
+    try:
+        while sys.stdin.isatty() and select.select([sys.stdin], [], [], 0.05)[0]:
+            rest.append(input(""))
+    except (EOFError, OSError, ValueError):
+        pass
+    return "".join("\n" + r for r in rest)
+
+
 def repl(agent):
     try:
         import readline
@@ -2056,7 +2069,8 @@ def repl(agent):
     while True:
         try:
             tag = c("35", "🧪 ") if agent.sandbox else ""
-            text = input(tag + c("1;34", f"{os.path.basename(agent.cwd) or '/'} ❯ ")).strip()
+            text = input(tag + c("1;34", f"{os.path.basename(agent.cwd) or '/'} ❯ "))
+            text = (text + pasted_rest()).strip()
         except EOFError:
             print()
             break

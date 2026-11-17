@@ -1,6 +1,37 @@
 {
   "tools": [
     {
+      "name": "nfc_tag_board",
+      "description": "Build a complete, tested NFC tag PCB a phone can write to, in one step: ST25DV04KC chip, PCB coil antenna and tuning capacitor sized for the board, JLC parts with LCSC numbers, schematic, placement, routing, ground pour, ERC and DRC. Use this for ANY request for an NFC tag/coil board instead of writing scripts.",
+      "command": [
+        "python3",
+        "{skill}/examples/nfc_tag.py"
+      ],
+      "readOnly": false,
+      "timeout": 300,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "folder": {
+            "type": "string",
+            "description": "New project folder, e.g. ~/kicad/nfc_tag (must not already contain the project)"
+          },
+          "size": {
+            "type": "string",
+            "description": "Board size WxH in mm (89x51) or inches (3.5x2in); at least 55x33. Default 64x33"
+          },
+          "coil": {
+            "type": "string",
+            "description": "Optional coil size WxH in mm; default fills the board"
+          }
+        },
+        "required": [
+          "folder",
+          "size"
+        ]
+      }
+    },
+    {
       "name": "kicad_overview",
       "description": "Summarize a KiCad project: sheets, bill of materials, board size/layers/smallest track, and a list of likely design mistakes (missing footprints or decoupling caps, one-pin nets...). Quick first look at an existing project.",
       "command": [

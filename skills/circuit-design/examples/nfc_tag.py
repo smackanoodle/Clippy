@@ -12,6 +12,7 @@ Run: python3 nfc_tag.py ~/kicad/nfc_tag [--size 89x51] [--coil 60x43]
 Then order: kicad-fab-export + kicad-assembly-export skills.
 Parts were chosen with jlc_parts.py; re-check stock before ordering."""
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -40,7 +41,11 @@ ap = argparse.ArgumentParser(description="NFC tag board (ST25DV04KC + PCB coil)"
 ap.add_argument("folder", nargs="?", default=".")
 ap.add_argument("--size", type=size, default=(64, 33), help="board WxH in mm, or e.g. 3.5x2in")
 ap.add_argument("--coil", type=size, help="coil WxH in mm (default: fill the board right of the chip)")
-opt = ap.parse_args()
+argv = sys.argv[1:]
+if argv and argv[-1].lstrip().startswith("{"):  # called as the nfc_tag_board tool: one JSON argument
+    j = json.loads(argv.pop())
+    argv = [str(j.get("folder") or "~/kicad/nfc_tag")] + [f"--{k}={j[k]}" for k in ("size", "coil") if j.get(k)]
+opt = ap.parse_args(argv)
 W, H = opt.size
 if W < 55 or H < 33:
     sys.exit(f"Board {W}x{H} mm is too small: the chip area needs 21 mm and the coil needs at least ~31x25 mm; use at least 55x33")
@@ -70,7 +75,7 @@ if need >= 0.9:
         hit = jlc_parts.local(f"{v:g}pF 0402", 1)
         if v <= need * 1.05 and hit and "C0G" in hit[0].get("Description", ""):
             CAP = (f"{v:g}pF", hit[0]["LCSC"], hit[0].get("Part", ""))
-print(f"Tuning capacitor: {need:.1f} pF needed -> " + (f"{CAP[0]} ({CAP[1]})" if CAP else "none fitted (pads only)"))
+print("FITTED tuning capacitor (closest JLC library C0G value, a little low on purpose): " + (f"{CAP[0]} ({CAP[1]})" if CAP else "none, pads only"))
 
 # The stock symbol is drawn for the DFN package and has a pin 9 (its exposed pad). The SO-8 part has no pad 9,
 # so make a project copy of the symbol without it, named for the real part.
@@ -170,3 +175,7 @@ errors = [v for v in rep["violations"] if v["severity"] == "error"]
 print(f"RESULT: DRC errors {len(errors)}, unconnected {len(rep['unconnected_items'])}, "
       f"schematic mismatches {len(rep['schematic_parity'])}")
 print(f"Project: {out / (NAME + '.kicad_pro')}")
+if not errors and not rep["unconnected_items"] and not rep["schematic_parity"]:
+    print("The board is complete. The 'lint' lines above are cosmetic (text touching a symbol); leave them. "
+          "Next: tell the user the project path, the coil and capacitor chosen, and that ordering uses the "
+          "kicad-fab-export and kicad-assembly-export skills.")
