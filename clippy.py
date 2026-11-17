@@ -33,8 +33,8 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialo
                              QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
                              QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox,
                              QProgressBar, QPushButton,
-                             QScrollArea, QSpinBox, QSystemTrayIcon, QTabWidget, QTextEdit,
-                             QVBoxLayout, QWidget)
+                             QScrollArea, QSpinBox, QSystemTrayIcon, QTableWidget, QTableWidgetItem,
+                             QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
 # Wayland ignores window positions, so the tray drop-down could not slide. Prefer XWayland
 # (falls back to Wayland if it is missing). Set QT_QPA_PLATFORM yourself to override.
@@ -56,6 +56,10 @@ try:
     from clippy_daemon import DAEMON_DEFAULTS
 except Exception:
     DAEMON_DEFAULTS = {}
+try:
+    from clippy_daemon import find_skills, skill_state
+except Exception:
+    find_skills = skill_state = None
 DEFAULTS.update(DAEMON_DEFAULTS)
 CFG = dict(DEFAULTS)
 try:
@@ -807,6 +811,8 @@ class SettingsDialog(QDialog):
         tabs.addTab(page, "Clippy")
         if DAEMON_DEFAULTS:
             tabs.addTab(self.daemon_page(), "Clippy Daemon")
+            if find_skills:
+                tabs.addTab(self.skills_page(), "Daemon Skills")
         outer = QVBoxLayout(self)
         outer.addWidget(tabs)
         self.base = QLineEdit(CFG["base"])
@@ -937,6 +943,81 @@ class SettingsDialog(QDialog):
             form.addRow(label, w)
         return page
 
+    STATES = (("Listed", "listed"), ("Hidden", "hidden"), ("Off", "off"))
+
+    def skills_page(self):
+        """Which Agent Skills Clippy Daemon names in its prompt (listed), keeps loadable by exact name only
+        (hidden), or ignores (off)."""
+        page = QWidget()
+        v = QVBoxLayout(page)
+        note = QLabel("<b>Listed</b> skills are named in every Clippy Daemon prompt, so the model can pick them. "
+                      "<b>Hidden</b> ones cost nothing in the prompt, but the model can still load them by exact "
+                      "name (when another skill says to). <b>Off</b> skills are ignored. The daemon rescans the "
+                      "skill folders and these settings at every request, so no restart is needed.")
+        note.setWordWrap(True)
+        v.addWidget(note)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Hide by pattern:"))
+        self.s_patterns = QLineEdit(str(CFG.get("daemon_skills_hidden") or ""))
+        self.s_patterns.setPlaceholderText("names or wildcards, comma-separated, e.g. kicad-*")
+        self.s_patterns.setToolTip("Matching skills start out Hidden. A choice in the table below wins over this.")
+        row.addWidget(self.s_patterns)
+        rescan = QPushButton("Rescan")
+        rescan.setToolTip("Look for new or removed skills, and apply the pattern")
+        row.addWidget(rescan)
+        v.addLayout(row)
+        self.s_table = QTableWidget(0, 3)
+        self.s_table.setHorizontalHeaderLabels(["Skill", "In the prompt", "Description"])
+        self.s_table.verticalHeader().setVisible(False)
+        self.s_table.horizontalHeader().setStretchLastSection(True)
+        self.s_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        v.addWidget(self.s_table)
+        self.s_over = dict(CFG.get("daemon_skills") or {})
+        self.s_used = self.s_patterns.text()
+        rescan.clicked.connect(self.fill_skills)
+        self.s_patterns.editingFinished.connect(self.fill_skills)
+        self.fill_skills()
+        return page
+
+    def harvest_skills(self):
+        """Turn the table's choices into overrides: only where a choice differs from what the pattern gives."""
+        base_cfg = {"daemon_skills_hidden": self.s_used, "daemon_skills": {}}
+        for r in range(self.s_table.rowCount()):
+            name = self.s_table.item(r, 0).text()
+            chosen = self.s_table.cellWidget(r, 1).currentData()
+            if chosen == skill_state(name, base_cfg):
+                self.s_over.pop(name, None)
+            else:
+                self.s_over[name] = chosen
+
+    def fill_skills(self):
+        if self.s_table.rowCount():
+            self.harvest_skills()
+        self.s_used = self.s_patterns.text()
+        cfg = {"daemon_skills_hidden": self.s_used, "daemon_skills": self.s_over}
+        try:
+            found = find_skills(os.path.expanduser(self.d_workdir.text().strip() or "~"), self.d_skills.text().strip())
+        except Exception as e:  # a broken skill folder shouldn't break the dialog
+            found = {}
+            self.s_table.setToolTip(f"Couldn't scan the skill folders: {e}")
+        self.s_table.setRowCount(0)
+        for name in sorted(found):
+            r = self.s_table.rowCount()
+            self.s_table.insertRow(r)
+            item = QTableWidgetItem(name)
+            item.setToolTip(str(found[name]["path"]))
+            self.s_table.setItem(r, 0, item)
+            combo = QComboBox()
+            for label, val in self.STATES:
+                combo.addItem(label, val)
+            combo.setCurrentIndex(combo.findData(skill_state(name, cfg)))
+            self.s_table.setCellWidget(r, 1, combo)
+            desc = QTableWidgetItem(found[name]["description"])
+            desc.setToolTip(found[name]["description"])
+            self.s_table.setItem(r, 2, desc)
+        self.s_table.resizeColumnsToContents()
+        self.s_table.setColumnWidth(2, 360)
+
     @staticmethod
     def spin(lo, hi, val, step=1):
         s = QSpinBox()
@@ -973,6 +1054,9 @@ class SettingsDialog(QDialog):
                        daemon_workdir=self.d_workdir.text().strip() or "~",
                        daemon_mcp=self.d_mcp.text().strip(), daemon_skill_dirs=self.d_skills.text().strip(),
                        daemon_notify=self.d_notify.text().strip())
+            if find_skills:
+                self.harvest_skills()
+                CFG.update(daemon_skills_hidden=self.s_patterns.text().strip(), daemon_skills=dict(self.s_over))
         save_settings()
 
 

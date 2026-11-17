@@ -33,6 +33,7 @@ git diff | python3 clippy_daemon.py -p "write a commit message for this"
 
 - **Tools:** `bash`, `read`, `write`, `edit`, `glob`, `grep`, plus any **MCP servers** from standard `mcp.json` files (stdio or HTTP).
 - **Skills:** standard [Agent Skills](https://agentskills.io) folders (`<name>/SKILL.md`), the same format used by OpenClaw, Claude Code and LM Studio. It looks in `./.agents/skills`, `~/.config/clippy/skills`, `~/.agents/skills`, `~/.openclaw/skills` and `~/.lmstudio/skills`, plus the `skills/` folder that ships with Clippy.
+- **Listed, hidden or off:** every skill is *listed* (named in each prompt), *hidden* (costs nothing in the prompt, but loadable by exact name, e.g. when another skill points to it) or *off*. Set this in Clippy → Settings → Daemon Skills, with `/skills hide|show|off|reset NAME`, or with the `daemon_skills_hidden` pattern (default `kicad-*`). Skill folders and these settings are rescanned at every request, so new skills appear without a restart.
 - **Skill tools:** a skill can include a `tools.json`. Its tools are only offered to the model after it loads that skill, so they cost no prompt space until they're needed. Each tool runs a command with its arguments as one JSON argument; `readOnly` tools run without asking, and the rest follow the approval mode and the sandbox like `bash`.
 - **`AGENTS.md` / `CLAUDE.md`** in the working folder are added to the instructions.
 - **Approvals:** `ask`, `auto-edit` or `yolo`. At any prompt you can also type feedback instead of yes/no.
@@ -80,7 +81,7 @@ At each step of `/apply` you can **`[e]dit`** the step before it runs (rename a 
 ### Commands
 
 ```
-/help  /tools  /skills  /mcp  /skill NAME  /mode ask|auto-edit|yolo  /cd PATH  /reset
+/help  /tools  /skills [hide|show|off|reset NAME]  /mcp  /skill NAME  /mode ask|auto-edit|yolo  /cd PATH  /reset
 /thinking  /review  /apply [files]  /discard  /notify [PATH|test|off]  /exit
 !COMMAND   run a shell command yourself; its output is shared with the model
 ```
