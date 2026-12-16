@@ -833,6 +833,7 @@ class Tools:
         t = max(1, min(int(a.get("timeout") or CFG["daemon_cmd_timeout"]), 600))
         marker = "__CLIPPY_CWD__"
         script = f'{cmd}\n__ec=$?; printf "\\n{marker}%s" "$PWD"; exit $__ec'
+        t_start = time.time()
         try:
             r = subprocess.run(["bash", "-c", script], cwd=self.a.cwd, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -846,7 +847,15 @@ class Tools:
             out = out[:-1] if out.endswith("\n") else out
             if os.path.isdir(new):
                 self.a.cwd = new
-        return (out.strip() or "(no output)") + (f"\n[exit code {r.returncode}]" if r.returncode else "")
+        checks = ""  # files the command wrote (cat > x.desktop ...) get the same checks as write/edit
+        for f in dict.fromkeys(re.findall(r"[\w~./+-]+\.(?:desktop|py|sh|bash|json)\b", cmd)):
+            q = self.path(f)
+            try:
+                if q.is_file() and q.stat().st_mtime >= t_start - 1:
+                    checks += check_file(q).replace("in this file", f"in {q}")
+            except OSError:
+                pass
+        return (out.strip() or "(no output)") + (f"\n[exit code {r.returncode}]" if r.returncode else "") + checks
 
     def read(self, a):
         p = self.path(a["path"])
@@ -860,7 +869,8 @@ class Tools:
         n = max(1, min(int(a.get("limit") or 400), 2000))
         body = "\n".join(f"{i:>5}\t{l}" for i, l in enumerate(lines[start - 1:start - 1 + n], start))
         more = len(lines) - (start - 1 + n)
-        return (body or "(empty)") + (f"\n[{more} more lines; use offset={start + n}]" if more > 0 else "")
+        return ((body or "(empty)") + (f"\n[{more} more lines; use offset={start + n}]" if more > 0 else "")
+                + check_file(p))
 
     def write(self, a):
         p, body = self.path(a["path"]), str(a.get("content") or "")
@@ -872,19 +882,29 @@ class Tools:
         if not body.strip():  # small models "copy" a file by writing it with no content
             return (f"Wrote an EMPTY file {p}. If you meant to copy another file, use bash: cp <source> {p}. "
                     "If you meant to write text, call write again with the full content.")
-        return f"Wrote {p} ({len(body.splitlines())} lines)"
+        return f"Wrote {p} ({len(body.splitlines())} lines)" + check_file(p)
 
     def edit(self, a):
         p = self.path(a["path"])
         text = p.read_text()
         old, new = str(a["old_string"]), str(a["new_string"])
         n = text.count(old)
+        if old and n == 0:
+            span = fuzzy_span(text, old)  # small models miss by a space or a character; accept a clear near-match
+            if span:
+                lines = text.splitlines(keepends=True)
+                i, j = span
+                new_text = "".join(lines[:i]) + new + ("\n" if new and not new.endswith("\n") and j < len(lines)
+                                                     else "") + "".join(lines[j:])
+                p.write_text(new_text)
+                return (f"Edited {p}: old_string was not exact, so lines {i + 1}-{j} (the closest match) were "
+                        "replaced. Read the file to check it." + check_file(p))
         if not old or n == 0:
             raise RuntimeError("old_string not found" + near_miss(text, old))
         if n > 1 and not a.get("replace_all"):
             raise RuntimeError(f"old_string matches {n} times; add more context or set replace_all")
         p.write_text(text.replace(old, new) if a.get("replace_all") else text.replace(old, new, 1))
-        return f"Edited {p} ({n if a.get('replace_all') else 1} replacement)"
+        return f"Edited {p} ({n if a.get('replace_all') else 1} replacement)" + check_file(p)
 
     def glob(self, a):
         root = self.path(a.get("path") or ".")
@@ -1608,6 +1628,47 @@ HINTS = [
 ]
 
 
+def check_file(p):
+    """After write/edit: find mistakes small models make and keep (they fix only what they are told is wrong)."""
+    probs, suf = [], p.suffix.lower()
+    try:
+        text = p.read_text(errors="replace")
+        if suf == ".py":
+            r = subprocess.run([sys.executable, "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())", str(p)],
+                               capture_output=True, text=True, timeout=20)
+            if r.returncode:
+                probs.append(r.stderr.strip().splitlines()[-1])
+            if re.search(r"print\([^\n]*end\s*=\s*['\"][^'\"]*['\"](?![^\n]*flush)", text) and "input(" not in text:
+                probs.append("print(..., end='') without flush=True does not show until a newline. "
+                             "For a prompt, use input('> ') instead.")
+        elif suf in (".sh", ".bash"):
+            r = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True, timeout=20)
+            if r.returncode:
+                probs.append(r.stderr.strip())
+        elif suf == ".json":
+            json.loads(text)
+        elif suf == ".desktop":
+            lines = [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+            if not lines or lines[0] != "[Desktop Entry]":
+                probs.append("The first line must be exactly [Desktop Entry]")
+            keys = {l.split("=", 1)[0].strip() for l in lines if "=" in l}
+            for k in ("Type", "Name", "Exec"):
+                if k not in keys:
+                    probs.append(f"Missing {k}=" + (" (ExecStart is not a valid key; use Exec)" if k == "Exec" and "ExecStart" in keys else ""))
+            if any("=" in l and " #" in l.split("=", 1)[1] for l in lines):
+                probs.append("Comments must be on their own line, not after a value")
+            if shutil.which("desktop-file-validate"):
+                r = subprocess.run(["desktop-file-validate", str(p)], capture_output=True, text=True, timeout=20)
+                probs += [l.split(": ", 1)[-1] for l in r.stdout.splitlines() if ": error: " in l][:4]
+    except ValueError as e:
+        probs.append(f"not valid JSON: {e}")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    probs = list(dict.fromkeys(probs))
+    return ("\n\nPROBLEMS FOUND in this file (fix them, then check again):\n" + "\n".join("- " + x for x in probs)
+            if probs else "")
+
+
 def read_notes(n=8):
     try:
         return [l for l in NOTES.read_text().splitlines() if l.startswith("- ")][-n:]
@@ -1615,8 +1676,11 @@ def read_notes(n=8):
         return []
 
 
-def write_note(request, msgs, cwd):
-    """After a finished request, note the files it wrote or edited (successfully), so later sessions know."""
+FIX_WORDS = re.compile(r"\b(fix|broken|repair|doesn'?t work|not working|error)\b", re.I)
+
+
+def touched_files(msgs, cwd, tools=("write", "edit")):
+    """Paths that successful write/edit (or other named) tool calls in msgs used, in order."""
     ok = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"
           and not str(m.get("content", "")).startswith(("Error", "Skipped", "The user declined"))}
     files = []
@@ -1626,10 +1690,16 @@ def write_note(request, msgs, cwd):
                 a = json.loads(c["function"]["arguments"] or "{}")
             except ValueError:
                 continue
-            if c["function"]["name"] in ("write", "edit") and c.get("id") in ok and a.get("path"):
-                f = str((Path(cwd) / os.path.expanduser(str(a["path"]))).resolve()).replace(str(HOME), "~", 1)
+            if c["function"]["name"] in tools and c.get("id") in ok and isinstance(a, dict) and a.get("path"):
+                f = (Path(cwd) / os.path.expanduser(str(a["path"]))).resolve()
                 if f not in files:
                     files.append(f)
+    return files
+
+
+def write_note(request, msgs, cwd):
+    """After a finished request, note the files it wrote or edited (successfully), so later sessions know."""
+    files = [str(f).replace(str(HOME), "~", 1) for f in touched_files(msgs, cwd)]
     if not files:
         return
     ask = " ".join(request.split("\n\n(Hint:")[0].split())
@@ -1640,6 +1710,29 @@ def write_note(request, msgs, cwd):
         NOTES.write_text("\n".join((old + [line])[-200:]) + "\n")
     except OSError:
         pass
+
+
+def fuzzy_span(text, old):
+    """Line range (start, end) in text that old_string clearly means, or None: equal apart from whitespace, or one
+    window at least 90% similar with no other window close to it."""
+    lines, want = text.splitlines(), old.strip("\n").splitlines()
+    k = len(want)
+    if not lines or not want or k > len(lines):
+        return None
+    norm = lambda ls: [" ".join(l.split()) for l in ls]
+    w = norm(want)
+    hits = [i for i in range(len(lines) - k + 1) if norm(lines[i:i + k]) == w]
+    if len(hits) == 1:
+        return hits[0], hits[0] + k
+    if hits or len(old.strip()) < 15:
+        return None
+    target = "\n".join(w)
+    scores = sorted(((difflib.SequenceMatcher(None, "\n".join(norm(lines[i:i + k])), target).ratio(), i)
+                     for i in range(len(lines) - k + 1)), reverse=True)
+    best, i = scores[0]
+    if best >= 0.9 and (len(scores) == 1 or scores[1][0] < best - 0.1):
+        return i, i + k
+    return None
 
 
 def near_miss(text, old):
@@ -1677,7 +1770,7 @@ def text_tool_calls(obj, names):
     """Tool calls the model wrote as JSON text ({"tool_name"|"name": ..., "arguments": {...}}, or a tool_calls list)."""
     if isinstance(obj.get("commands"), list) and "bash" in names and not obj.get("tool_calls"):
         # agent-benchmark style {"analysis", "plan", "commands": [...]}: the model means to run these commands
-        cmds = [c if isinstance(c, str) else (c.get("command") or c.get("keystrokes") or c.get("cmd"))
+        cmds = [c if isinstance(c, str) else (c.get("command") or c.get("keystrokes") or c.get("cmd") or c.get("key") or c.get("keys"))
                 for c in obj["commands"] if isinstance(c, (str, dict))]
         cmds = [c.strip() for c in cmds if isinstance(c, str) and c.strip()]
         return [{"id": f"text{int(time.time() * 1000)}_{k}", "type": "function",
@@ -1686,10 +1779,13 @@ def text_tool_calls(obj, names):
     calls = []
     for k, it in enumerate(items):
         it = it.get("function", it) if isinstance(it, dict) else {}
-        name = it.get("tool_name") or it.get("name") or it.get("tool")
+        name = it.get("tool_name") or it.get("name") or it.get("tool") or it.get("action")
         if name not in names:
             return []
-        args = it.get("arguments", it.get("parameters", it.get("args", {})))
+        args = it.get("arguments", it.get("parameters", it.get("args", it.get("input"))))
+        if args is None:  # flat {"action": "edit", "path": ..., "old_string": ...}: the other keys are the arguments
+            args = {key: v for key, v in it.items()
+                    if key not in ("tool_name", "name", "tool", "action", "analysis", "plan", "thought", "reason")}
         calls.append({"id": f"text{int(time.time() * 1000)}_{k}", "type": "function",
                       "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}})
     return calls
@@ -1843,8 +1939,9 @@ class Agent:
         self.last_est = 0  # the start of the prompt changed, so LM Studio re-reads all of it
 
     # ---- model call
-    def call(self, tools, step):
-        body = {"model": self.model, "messages": self.messages, "tools": tools, "stream": True,
+    def call(self, tools, step, no_think=False):
+        msgs = self.messages + ([{"role": "assistant", "content": "<think>\n</think>\n"}] if no_think else [])
+        body = {"model": self.model, "messages": msgs, "tools": tools, "stream": True,
                 "temperature": CFG["daemon_temperature"], "max_tokens": int(CFG["daemon_max_tokens"]),
                 "stream_options": {"include_usage": True}}
         if CFG["daemon_thinking"] is not None:
@@ -2121,7 +2218,7 @@ class Agent:
         tools = self.schemas()
         t_turn, self.n_tools, tokens_out = time.time(), 0, 0
         seen = {}  # (tool, arguments) -> (times, output): catches a model repeating the same failing call
-        nudged = False
+        nudged = checked = False
 
         def summary(steps):
             print(dim(f"  ── done in {fmt_time(time.time() - t_turn)} · {steps} step{'s' * (steps != 1)} · "
@@ -2133,6 +2230,11 @@ class Agent:
                 tools = self.schemas()  # a skill loaded last step may have added tools
                 self.compact(tools)
                 msg, usage, st = self.call(tools, step)
+                if not msg["content"] and not msg.get("tool_calls") and self.cut_off:
+                    # it thought until max_tokens and said nothing: ask again with thinking skipped (a prefilled
+                    # empty <think></think>, which LFM2.5 and Qwen3-style models accept)
+                    info("[the model ran out of room while thinking: asking again without thinking]")
+                    msg, usage, st = self.call(tools, step, no_think=True)
                 if usage:
                     out_t = usage.get("completion_tokens") or 0
                     tokens_out += out_t
@@ -2166,6 +2268,19 @@ class Agent:
                     self.messages.append({"role": "user", "content": NUDGE})
                     self.log(self.messages[-1])
                     continue
+                if not msg.get("tool_calls") and not checked:
+                    # small models say "fixed" while the checks still list problems: send it back once
+                    checked = True
+                    names = ("write", "edit", "read") if FIX_WORDS.search(text) else ("write", "edit")
+                    left = [(f, check_file(f)) for f in touched_files(self.messages[checkpoint:], self.cwd, names)]
+                    left = [(f, pr) for f, pr in left if pr]
+                    if left:
+                        info(f"[{len(left)} file(s) still have problems: asking the model to fix them]")
+                        self.messages.append({"role": "user", "content": "Not done yet. " + "".join(
+                            pr.replace("PROBLEMS FOUND in this file", f"{f} still has problems")
+                            for f, pr in left).strip() + "\nFix these, then answer."})
+                        self.log(self.messages[-1])
+                        continue
                 if not msg.get("tool_calls"):
                     summary(step)
                     self.status = "done"
