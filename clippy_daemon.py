@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clippy Daemon: Clippy as a terminal agent for automating CLI workflows (LM Studio).
+"""Clippy Daemon: Clippy as a terminal agent for automating CLI workflows (local llama-server, see llm_server.py).
 
 Launch it from Clippy's  >_  button (ejects Clippy's model if the daemon uses another), or run it directly:
     python3 clippy_daemon.py                    interactive session
@@ -55,6 +55,9 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import llm_server as LLM  # noqa: E402  (the local llama-server, shared with Clippy)
+
 HOME = Path.home()
 CONFIG = HOME / ".config" / "clippy" / "settings.json"
 HISTORY = HOME / ".config" / "clippy" / "daemon_history"
@@ -76,8 +79,8 @@ DAEMON_DEFAULTS = {
     "daemon_cmd_timeout": 120,    # default seconds per bash command
     "daemon_approval": "ask",     # ask | auto-edit | yolo
     "daemon_thinking": None,      # None = don't send enable_thinking
-    "daemon_load": True,          # (re)load the model with daemon_ctx via lms
-    "daemon_gpu": "",             # "" = LM Studio decides, or off / max / 0.5
+    "daemon_load": True,          # make sure the model has at least daemon_ctx of context (restarts the server if not)
+    "daemon_gpu": "",             # unused since the move to llama-server (kept so old settings files still load)
     "daemon_eject": True,         # Clippy unloads its model before launching the daemon, if the daemon's differs
     "daemon_terminal": "konsole",
     "daemon_workdir": "~",
@@ -93,7 +96,7 @@ DAEMON_DEFAULTS = {
     "daemon_notify": "",          # script run after each request finishes ("" = none); see /notify
     "daemon_pdf_dir": "~/Documents/Datasheets",  # where web_fetch saves PDFs; default folder for the pdf tools
     "daemon_search_url": "",      # "" = DuckDuckGo; or a SearXNG address (http://localhost:8888) for web_search
-    "daemon_agent": "clippy",     # what the >_ button opens: clippy (this agent) | claude (Claude Code on LM Studio)
+    "daemon_agent": "clippy",     # what the >_ button opens: clippy (this agent) | claude (Claude Code on the local server)
     "daemon_claude_ctx": 32768,   # context to load the model with for Claude Code (its prompt alone is ~10k tokens)
 }
 
@@ -111,11 +114,12 @@ DENY = [".ssh", ".gnupg", ".password-store", ".aws", ".kube", ".mozilla", ".pki"
 
 
 def load_cfg():
-    cfg = {"base": "http://127.0.0.1:1234/v1", "model": "", **DAEMON_DEFAULTS}
+    cfg = {"base": LLM.DEFAULT_BASE, "model": "", **LLM.SERVER_DEFAULTS, **DAEMON_DEFAULTS}
     try:
         cfg.update(json.loads(CONFIG.read_text()))
     except (OSError, ValueError):
         pass
+    LLM.migrate(cfg)  # settings saved for LM Studio (Clippy saves the migrated file)
     return cfg
 
 
@@ -244,11 +248,6 @@ def clip(text, n):
     return text[:h] + f"\n...[{len(text) - n} chars cut]...\n" + text[-(n - h):]
 
 
-def lms_path():
-    p = shutil.which("lms") or str(HOME / ".lmstudio" / "bin" / "lms")
-    return p if os.path.exists(p) else None
-
-
 def api(path):
     b = (CFG["daemon_base"] or CFG["base"]).strip().rstrip("/")
     return (b if b.endswith("/v1") else b + "/v1") + path
@@ -256,68 +255,45 @@ def api(path):
 
 # ------------------------------------------------------------------ model setup
 def server_up():
+    """Model ids the server lists, or None if it doesn't answer."""
     try:
-        with urllib.request.urlopen(api("/models"), timeout=5) as r:
+        req = urllib.request.Request(api("/models"), headers=LLM.headers(api(""), json_body=False))
+        with urllib.request.urlopen(req, timeout=5) as r:
             return [m["id"] for m in json.load(r)["data"]]
     except Exception:
         return None
 
 
 def ensure_model(model, no_load=False):
-    """Start the LM Studio server if needed and load the model with the daemon's context length.
-    Returns the model id to use."""
-    lms = lms_path()
-    if spin_while("connecting to LM Studio", server_up) is None:
-        if not lms:
-            raise SystemExit(err(f"LM Studio server isn't reachable at {api('')} and lms isn't installed."))
-        info("Starting the LM Studio server...")
-        subprocess.run([lms, "server", "start"], stdin=subprocess.DEVNULL)
-        if server_up() is None:
-            raise SystemExit(err("Couldn't start the LM Studio server."))
-    loaded = []
-    if lms:
-        try:
-            out = subprocess.run([lms, "ps", "--json"], capture_output=True, text=True, timeout=30).stdout
-            loaded = [m for m in json.loads(out or "[]") if m.get("type", "llm") == "llm"]
-        except (subprocess.SubprocessError, ValueError):
-            pass
+    """Start the model server if needed and get the model ready with at least the daemon's context length.
+    Returns the model name to use."""
+    base = api("")
+    ctx = 0 if no_load or not CFG["daemon_load"] else int(CFG["daemon_ctx"])
+    try:
+        if LLM.settings()["llm_server"] and LLM.is_local(base):
+            if not LLM.up(base):
+                spin_while("starting the model server", LLM.start, base)
+            name = LLM.resolve(model) or model
+            if ctx and LLM.preset_ctx(name) < ctx:
+                info(f"Restarting the model server to give {name} a {ctx}-token context...")
+            elif name and name not in LLM.loaded(base):
+                info(f"Loading {name}...")
+            return spin_while("getting the model ready", LLM.ensure, model, ctx, base)
+    except LLM.ServerError as e:
+        raise SystemExit(err(str(e)))
+    except OSError as e:
+        raise SystemExit(err(f"The model server at {base} isn't answering: {e}"))
+    ids = spin_while("connecting to the model server", server_up)  # a server we don't manage
+    if ids is None:
+        raise SystemExit(err(f"The model server at {base} isn't reachable."))
+    model = model or next((i for i in ids if "embed" not in i.lower()), "")
     if not model:
-        if loaded:
-            model = loaded[0]["identifier"]
-        elif lms:
-            try:
-                out = subprocess.run([lms, "ls", "--json"], capture_output=True, text=True, timeout=30).stdout
-                model = next(m["modelKey"] for m in json.loads(out) if m.get("type") == "llm")
-            except (subprocess.SubprocessError, ValueError, StopIteration, KeyError):
-                pass
-        if not model:
-            ids = server_up() or []
-            model = next((i for i in ids if "embed" not in i.lower()), "")
-        if not model:
-            raise SystemExit(err("No model found. Set a model in Clippy > Settings > Clippy Daemon."))
-    if no_load or not CFG["daemon_load"] or not lms:
-        return model
-    ctx = int(CFG["daemon_ctx"])
-    have = next((m for m in loaded if model in (m.get("identifier"), m.get("modelKey"))), None)
-    if have and have.get("contextLength") == ctx:
-        return have["identifier"]
-    if have:
-        info(f"Reloading {model} with a {ctx}-token context (was {have.get('contextLength')})...")
-        subprocess.run([lms, "unload", have["identifier"]], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
-    else:
-        info(f"Loading {model} with a {ctx}-token context...")
-    cmd = [lms, "load", model, "-c", str(ctx), "-y"]
-    if str(CFG["daemon_gpu"]).strip():
-        cmd += ["--gpu", str(CFG["daemon_gpu"]).strip()]
-    if subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode:
-        raise SystemExit(err(f"lms load {model} failed (see above). If it's not downloaded, get it in LM Studio "
-                             "or change the model in Clippy > Settings > Clippy Daemon; if it ran out of memory, "
-                             "lower the context length."))
+        raise SystemExit(err("No model found. Set a model in Clippy > Settings > Clippy Daemon."))
     return model
 
 
 def run_claude_code(model, cwd):
-    """Replace this process with Claude Code, pointed at LM Studio's Anthropic-compatible /v1/messages endpoint
+    """Replace this process with Claude Code, pointed at the model server's Anthropic-compatible /v1/messages endpoint
     and the local model. Claude Code's own prompt is ~10k tokens, so the model needs a big context; on a CPU the
     first reply of a session takes minutes (measured: 185 s on a T480 with LFM2.5-8B-A1B)."""
     claude = shutil.which("claude") or str(HOME / ".local" / "bin" / "claude")
@@ -328,12 +304,12 @@ def run_claude_code(model, cwd):
     # drop session variables inherited when this is started from inside another Claude Code session
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_") and k != "CLAUDECODE"}
     env.update(ANTHROPIC_BASE_URL=base,
-               ANTHROPIC_AUTH_TOKEN=os.environ.get("LM_API_TOKEN", "lmstudio"),
+               ANTHROPIC_AUTH_TOKEN=LLM.api_key() if LLM.is_local(base) else os.environ.get("LM_API_TOKEN", "none"),
                ANTHROPIC_MODEL=model,
                ANTHROPIC_DEFAULT_HAIKU_MODEL=model,   # background tasks use the same local model
                CLAUDE_CODE_MAX_CONTEXT_TOKENS=str(CFG["daemon_ctx"]),
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
-    env.pop("ANTHROPIC_API_KEY", None)  # an Anthropic key would be sent to LM Studio and take precedence
+    env.pop("ANTHROPIC_API_KEY", None)  # an Anthropic key would be sent to the local server and take precedence
     info(f"Starting Claude Code with {model} on {base} ({CFG['daemon_ctx']}-token context). "
          "On a CPU the first reply can take a few minutes while it reads Claude Code's prompt.")
     os.chdir(os.path.expanduser(cwd or "~"))
@@ -1596,7 +1572,7 @@ SYSTEM = """You are Clippy Daemon, a command-line agent on the user's Fedora Lin
 Date: {date} (run `date` for the time). Working folder: {cwd}. User: {user}."""
 WEB_RULE = "\n- For facts you are unsure of, or that may have changed, use web_search then web_fetch, and give the URL you used."
 # The web tools cost ~300 prompt tokens, so they are offered only once a request looks like it needs the web
-# (then for the rest of the conversation: changing the tool list makes LM Studio re-read the whole prompt).
+# (then for the rest of the conversation: changing the tool list makes the server re-read the whole prompt).
 WEB_WORDS = re.compile(r"\b(web|internet|online|search|google|look ?up|url|https?|website|site|page|download|"
                        r"datasheet|docs?|documentation|latest|news|price|wiki|github|pdf|forum|reddit)", re.I)
 NUDGE = ("You showed a command instead of running it. If I asked you to do this, run it yourself now with the "
@@ -1614,8 +1590,10 @@ HINTS = [
      "Look at the CSV header line first (head -3 <file>) to see which column holds what."),
     # small models write broken bash (quoting, ${...} syntax) and can't fix it; Python they get right
     (re.compile(r"^(?!.*\b(bash|shell|sh|zsh|javascript|js|node|rust|go|c\+\+|java|ruby|php|html|shortcut|launcher|"
-                r"\.desktop|the|my|existing)\b.*\b(program|cli|app|game|tool|script|utility)\b)(?!.*\bshortcut)"
-                r".*\b(make|write|create|build|code)\b.*\b(program|cli|app|game|tool|script|utility)\b", re.I | re.S),
+                r"\.desktop|the|my|existing)\b.*(?<![\w/.~-])(program|cli|app|game|tool|script|utility)(?![\w/.-]))"
+                r"(?!.*\bshortcut)"
+                r".*\b(make|write|create|build|code)\b.*(?<![\w/.~-])(program|cli|app|game|tool|script|utility)s?"
+                r"(?![\w/.-])", re.I | re.S),  # not words inside paths (~/project/app/config.toml)
      "Write it as one Python 3 file (standard library only) with the write tool, then test it by piping input, "
      "e.g. printf 'shake\\nquit\\n' | python3 <file>. If a person types into it, print a short greeting and "
      "read with input('> ') in a loop (so it does not look frozen), and stop on quit or end of input. "
@@ -1819,7 +1797,7 @@ class Agent:
         self.reset()
 
     def system_prompt(self):
-        # Date only: this text starts every prompt, and if it changes LM Studio must re-read the whole
+        # Date only: this text starts every prompt, and if it changes the server must re-read the whole
         # conversation. With the time in it, that happened on nearly every request.
         text = SYSTEM.format(date=datetime.now().strftime("%Y-%m-%d, %A"), cwd=self.cwd,
                              user=os.environ.get("USER", "user"), web=WEB_RULE if getattr(self, "web", False) else "")
@@ -1902,8 +1880,8 @@ class Agent:
         size = lambda: base + self.estimate(self.messages)
         if size() <= budget:
             return
-        # Every trim changes the start of the prompt, and LM Studio then re-reads ALL of it (minutes on a CPU).
-        # So trim well below the limit, letting the next several steps reuse LM Studio's cache.
+        # Every trim changes the start of the prompt, and the server then re-reads ALL of it (minutes on a CPU).
+        # So trim well below the limit, letting the next several steps reuse the server's cache.
         target, before = int(budget * 0.7), size()
         skill_ids = {tc["id"] for m in self.messages if m["role"] == "assistant"
                      for tc in m.get("tool_calls") or [] if tc["function"]["name"] == "skill"}
@@ -1936,7 +1914,7 @@ class Agent:
         info(f"[context was nearly full: trimmed older output ({fmt_num(before)} -> {fmt_num(size())} tokens). "
              "/reset starts fresh]")
         self.log({"event": "compacted", "from": before, "to": size()})
-        self.last_est = 0  # the start of the prompt changed, so LM Studio re-reads all of it
+        self.last_est = 0  # the start of the prompt changed, so the server re-reads all of it
 
     # ---- model call
     def call(self, tools, step, no_think=False):
@@ -1946,9 +1924,8 @@ class Agent:
                 "stream_options": {"include_usage": True}}
         if CFG["daemon_thinking"] is not None:
             body["chat_template_kwargs"] = {"enable_thinking": bool(CFG["daemon_thinking"])}
-        req = urllib.request.Request(api("/chat/completions"), json.dumps(body).encode(),
-                                     {"Content-Type": "application/json"})
-        # LM Studio reuses its cache for the unchanged start of the conversation, so only the new part
+        req = urllib.request.Request(api("/chat/completions"), json.dumps(body).encode(), LLM.headers(api("")))
+        # The server reuses its cache for the unchanged start of the conversation, so only the new part
         # has to be read. Estimate it, and use the speed measured on earlier calls for a % bar.
         est = self.estimate(tools) + self.estimate(self.messages)
         new = est - self.last_est if 0 < self.last_est <= est else est
@@ -1968,6 +1945,7 @@ class Agent:
         t_start = time.time()
         content, calls, usage, started, ttft = "", {}, None, False, None
         n_think, self.cut_off = 0, False
+        echo, echo_buf = no_think, ""
         live = {"think": 0, "think_t0": None, "tool_t0": None, "names": "", "size": 0}  # read by the spinner
 
         def total(t):
@@ -1987,7 +1965,7 @@ class Agent:
             try:
                 r = urllib.request.urlopen(req, timeout=CFG["daemon_timeout"])
             except urllib.error.HTTPError as e:
-                raise RuntimeError(f"LM Studio error {e.code}: {e.read().decode('utf-8', 'replace')[:400]}")
+                raise RuntimeError(f"Model server error {e.code}: {e.read().decode('utf-8', 'replace')[:400]}")
             with r:
                 for raw in r:
                     line = raw.decode("utf-8", "replace").strip()
@@ -2034,6 +2012,12 @@ class Agent:
                                 live["think_t0"] = time.time()
                                 STATUS.restart(thinking_line)
                     text = delta.get("content") or ""
+                    if echo and text:  # don't print the echoed prefill <think></think> of a no-think call
+                        joined = echo_buf + text
+                        if "<think>\n</think>\n".startswith(joined.lstrip()) or joined.lstrip() == "":
+                            echo_buf, text = joined, ""
+                        else:
+                            text, echo, echo_buf = re.sub(r"^\s*<think>\s*</think>\s*", "", joined), False, ""
                     if text:
                         STATUS.stop()
                         live["think_t0"] = None
@@ -2066,7 +2050,8 @@ class Agent:
         if started or thinking_shown:
             print(flush=True)
         self.last_est = self.estimate(tools) + self.estimate(self.messages) + len(content) // 3
-        msg = {"role": "assistant", "content": content.strip()}
+        # with thinking skipped (a prefilled empty <think></think>), llama-server echoes that block back
+        msg = {"role": "assistant", "content": re.sub(r"^\s*<think>\s*</think>\s*", "", content).strip()}
         if calls:
             msg["tool_calls"] = [dict(calls[i], id=calls[i]["id"] or f"call_{i}") for i in sorted(calls)]
         stats = {"time": time.time() - t_start, "ttft": ttft or 0, "think": n_think}
@@ -2212,7 +2197,7 @@ class Agent:
         self.refresh_skills()  # skills added, removed or hidden since the last request
         if not self.web and (WEB_WORDS.search(text) or self.skill_tools):
             self.web = True
-        self.messages[0]["content"] = self.system_prompt()  # unchanged text keeps LM Studio's cache
+        self.messages[0]["content"] = self.system_prompt()  # unchanged text keeps the server's cache
         self.messages.append({"role": "user", "content": text + hints_for(text)})
         self.log(self.messages[-1])
         tools = self.schemas()
@@ -2775,7 +2760,7 @@ def main():
     ap.add_argument("-m", "--model", help="model to use (overrides settings)")
     ap.add_argument("--ctx", type=int, help="context length (overrides settings)")
     ap.add_argument("-C", "--cwd", help="working folder")
-    ap.add_argument("--no-load", action="store_true", help="don't (re)load the model through lms")
+    ap.add_argument("--no-load", action="store_true", help="don't restart the server for a bigger context")
     sb = ap.add_mutually_exclusive_group()
     sb.add_argument("--sandbox", action="store_true", default=None, help="run tools in the sandbox")
     sb.add_argument("--no-sandbox", action="store_false", dest="sandbox", help="run tools for real")

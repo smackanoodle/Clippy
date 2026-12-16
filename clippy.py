@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Clippy v2: local assistant for LM Studio (Fedora KDE).
+"""Clippy v2: local assistant on a local llama.cpp model server (Fedora KDE).
 
 Two-stage tools: keywords pick which tools the model sees (it can ask for more with
 request_tools), so the prompt stays small. Every action asks first.
 
 Setup:  sudo dnf install python3-pyqt6 brightnessctl playerctl ripgrep
-Run:    python3 clippy.py   (LM Studio server running, model loaded)
+Run:    python3 clippy.py   (starts llama-server itself; see llm_server.py)
 Add a tool: write a function and put a @reg(...) line above it.
 """
 import difflib
@@ -44,15 +44,16 @@ if os.environ.get("WAYLAND_DISPLAY"):
 HOME = Path.home()
 SKIP_DIRS = {"node_modules", "__pycache__", "venv", ".cache", ".git", ".npm", ".cargo", ".rustup"}
 CONFIG = HOME / ".config" / "clippy" / "settings.json"
-DEFAULTS = {"base": "http://127.0.0.1:1234/v1", "model": "", "max_steps": 6, "max_result": 3000,
+DEFAULTS = {"base": "http://127.0.0.1:8080/v1", "model": "", "max_steps": 6, "max_result": 3000,
             "temperature": 0.2, "timeout": 900, "history": 2, "hidden": False, "auto": False, "stream": True, "debug": False, "force_gpu": False, "gpu": "off", "ctx": 8192,
             "prompt": "original", "thinking": None,
             "auto_tools": ["set_brightness", "set_volume", "media_control", "screenshot",
                            "set_timer", "open_url", "open_app", "power_profile"]}
 # Clippy Daemon (terminal agent) lives next to this file; its daemon_* settings are edited here.
 DAEMON_SCRIPT = Path(__file__).resolve().with_name("clippy_daemon.py")
+sys.path.insert(0, str(DAEMON_SCRIPT.parent))
+import llm_server as LLM  # noqa: E402  (the local llama-server both programs use)
 try:
-    sys.path.insert(0, str(DAEMON_SCRIPT.parent))
     from clippy_daemon import DAEMON_DEFAULTS
 except Exception:
     DAEMON_DEFAULTS = {}
@@ -61,6 +62,7 @@ try:
 except Exception:
     find_skills = skill_state = None
 DEFAULTS.update(DAEMON_DEFAULTS)
+DEFAULTS.update(LLM.SERVER_DEFAULTS)
 CFG = dict(DEFAULTS)
 try:
     CFG.update(json.loads(CONFIG.read_text()))
@@ -95,6 +97,10 @@ def refresh_settings():
     for k, v in disk.items():
         if k in CFG and CFG[k] == _SAVED.get(k) and v != CFG[k]:
             CFG[k] = _SAVED[k] = v
+
+
+if LLM.migrate(CFG):  # settings saved for LM Studio: its URL and model names
+    save_settings()
 
 
 def api(path):
@@ -735,42 +741,32 @@ def trim(msgs, keep=2):
     return msgs if len(users) <= keep else msgs[:1] + msgs[users[-keep]:]
 
 
-LOADED = set()
+EMPTY_THINK = re.compile(r"^\s*<think>\s*</think>\s*")
+LOADED = {}  # (model setting, context) -> the server's model name, once checked this session
 
 
 def ensure_loaded(model):
-    """Unload and reload the model once per session with explicit GPU/context settings."""
-    if not CFG["force_gpu"] or not model or model in LOADED:
-        return
-    lms = shutil.which("lms") or str(HOME / ".lmstudio" / "bin" / "lms")
-    if not os.path.exists(lms):
-        raise RuntimeError("Can't find the lms command to reload the model")
-    subprocess.run([lms, "unload", model], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
-    r = subprocess.run([lms, "load", model, "--gpu", str(CFG["gpu"]), "--context-length", str(CFG["ctx"]), "-y"],
-                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
-    if r.returncode:
-        raise RuntimeError("lms load failed: " + (r.stderr or r.stdout).strip()[:300])
-    LOADED.add(model)
+    """Start the model server if needed and return the model name to request ("" = ask the server). With "Make sure
+    the model has at least this context" on, the model gets CFG["ctx"] tokens of context (restarting the server
+    if it had less)."""
+    key = (model, int(CFG["ctx"]) if CFG["force_gpu"] else 0)
+    if key not in LOADED:
+        LOADED[key] = LLM.ensure(model, ctx=key[1], url=CFG["base"])
+    return LOADED[key]
 
 
 def available_models():
-    """Every chat model downloaded in LM Studio's models folder, loaded or not, as names `lms load` and the API
-    accept. Uses `lms ls`; without lms, scans the folder for .gguf files (skipping vision projectors/embeddings)."""
-    lms = shutil.which("lms") or str(HOME / ".lmstudio" / "bin" / "lms")
+    """Every chat model in the model folders (llm_models_dirs, see llm_server.py), loaded or not; with no local
+    files (another server), the models that server lists."""
+    names = sorted(LLM.scan_models(), key=str.lower)
+    if names:
+        return names
     try:
-        r = subprocess.run([lms, "ls", "--json"], capture_output=True, text=True, stdin=DEVNULL, timeout=15)
-        found = [m["modelKey"] for m in json.loads(r.stdout) if m.get("type") == "llm" and m.get("modelKey")]
-        if found:
-            return sorted(found, key=str.lower)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        pass
-    root = HOME / ".lmstudio" / "models"
-    try:
-        root = Path(json.loads((HOME / ".lmstudio" / "settings.json").read_text())["downloadsFolder"])
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return sorted({str(p.relative_to(root)) for p in root.rglob("*.gguf")
-                   if not re.search(r"mmproj|embed", p.name, re.I)}, key=str.lower)
+        req = urllib.request.Request(api("/models"), headers=LLM.headers(CFG["base"], json_body=False))
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return sorted((m["id"] for m in json.load(r)["data"] if "embed" not in m["id"].lower()), key=str.lower)
+    except Exception:
+        return []
 
 
 def model_box(current, blank):
@@ -784,13 +780,13 @@ def model_box(current, blank):
         box.insertItem(1, current)
     box.setCurrentText(current)
     box.lineEdit().setPlaceholderText(blank)
-    box.setToolTip("Models downloaded in LM Studio. Pick one, or type a name.")
+    box.setToolTip("Models found in " + ", ".join(str(d) for d in LLM.model_dirs()) + ". Pick one, or type a name.")
     return box
 
 
 class Unload(QThread):
-    """`lms unload`, off the GUI thread. No arguments: every model. With `keep`: only the loaded chat models
-    other than `keep` (the daemon's model, which then needn't be loaded again)."""
+    """Unload models from the model server, off the GUI thread. No arguments: every model. With `keep`: the
+    loaded models other than `keep` (the daemon's model, which then needn't be loaded again)."""
     result = pyqtSignal(str)
 
     def __init__(self, keep=None):
@@ -798,27 +794,15 @@ class Unload(QThread):
         self.keep = keep
 
     def run(self):
-        lms = shutil.which("lms") or str(HOME / ".lmstudio" / "bin" / "lms")
-        if not os.path.exists(lms):
-            return self.result.emit("Can't find the lms command to unload models.")
         try:
-            if not self.keep:
-                r = subprocess.run([lms, "unload", "--all"], capture_output=True, text=True,
-                                   stdin=subprocess.DEVNULL, timeout=60)
-                out = (r.stdout or r.stderr).strip()
-                return self.result.emit(("Unload failed: " if r.returncode else "") +
-                                        (out[:300] or "All models unloaded."))
-            ps = subprocess.run([lms, "ps", "--json"], capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL, timeout=30).stdout
-            gone = []
-            for m in json.loads(ps or "[]"):
-                ids = {m.get("identifier"), m.get("modelKey")}
-                if m.get("type", "llm") == "llm" and self.keep not in ids:
-                    subprocess.run([lms, "unload", m["identifier"]], capture_output=True,
-                                   stdin=subprocess.DEVNULL, timeout=60)
-                    gone.append(m["identifier"])
+            if not LLM.up(CFG["base"]):
+                return self.result.emit("The model server isn't running, so nothing is loaded.")
+            keep = (LLM.resolve(self.keep) or self.keep) if self.keep else None
+            gone = LLM.unload_all(CFG["base"], keep=keep)
         except Exception as e:
             return self.result.emit(f"Unload failed: {e}")
+        if not self.keep:
+            return self.result.emit("Unloaded " + ", ".join(gone) + "." if gone else "No models were loaded.")
         self.result.emit("Unloaded " + ", ".join(gone) + " for the daemon's model." if gone else
                          "Nothing to unload.")
 
@@ -836,12 +820,12 @@ class Call(QThread):
 
     def run(self):
         try:
-            model = CFG["model"].strip()
-            if not model:
-                with urllib.request.urlopen(api("/models"), timeout=10) as r:
+            model = ensure_loaded(CFG["model"].strip())
+            if not model:  # no model set and a server we don't manage: use the first one it has
+                req = urllib.request.Request(api("/models"), headers=LLM.headers(CFG["base"], json_body=False))
+                with urllib.request.urlopen(req, timeout=10) as r:
                     ids = [m["id"] for m in json.load(r)["data"]]
                 model = next((i for i in ids if "embed" not in i.lower()), ids[0])
-            ensure_loaded(CFG["model"].strip())
             body = {"model": model, "messages": self.messages,
                     "temperature": CFG["temperature"], "stream": CFG["stream"]}
             if self.tools:
@@ -856,13 +840,14 @@ class Call(QThread):
                 # block makes them skip it: ~2-3 s instead of ~8 s per call, with the same tool choices.
                 body["messages"] = self.messages + [{"role": "assistant", "content": "<think>\n</think>\n"}]
             req = urllib.request.Request(api("/chat/completions"), json.dumps(body).encode(),
-                                         {"Content-Type": "application/json"})
+                                         LLM.headers(CFG["base"]))
             if CFG["debug"]:
                 CONFIG.parent.mkdir(parents=True, exist_ok=True)
                 (CONFIG.parent / "last_request.json").write_text(json.dumps(body, indent=2))
             if not CFG["stream"]:
                 with urllib.request.urlopen(req, timeout=CFG["timeout"]) as r:
                     whole = json.load(r)["choices"][0]["message"]
+                whole["content"] = EMPTY_THINK.sub("", whole.get("content") or "")
                 if CFG["debug"]:
                     (CONFIG.parent / "last_reply.json").write_text(json.dumps(whole, indent=2))
                 self.done.emit(whole)
@@ -891,14 +876,17 @@ class Call(QThread):
                         slot["function"]["arguments"] += fn.get("arguments") or ""
                     n += 1
                     self.progress.emit(n, n / max(time.time() - t0, 0.001))
-            msg = {"content": content}
+            msg = {"content": EMPTY_THINK.sub("", content)}  # llama-server echoes the prefilled empty think block
             if calls:
                 msg["tool_calls"] = [dict(calls[i], id=calls[i]["id"] or f"call_{i}") for i in sorted(calls)]
             if CFG["debug"]:
                 (CONFIG.parent / "last_reply.json").write_text(json.dumps(msg, indent=2))
             self.done.emit(msg)
+        except LLM.ServerError as e:
+            self.failed.emit(str(e))
         except Exception as e:
-            self.failed.emit(f"Couldn't get an answer from LM Studio: {e}")
+            LOADED.clear()  # check the server again next time (it may have stopped)
+            self.failed.emit(f"Couldn't get an answer from the model server: {e}")
 
 
 # ------------------------------------------------------------------- window
@@ -932,7 +920,7 @@ class SettingsDialog(QDialog):
         self.stream.setChecked(CFG["stream"])
         self.debug = QCheckBox("Save last request/reply to ~/.config/clippy/ for debugging")
         self.debug.setChecked(CFG["debug"])
-        self.force = QCheckBox("Reload the model once per session with GPU off (needs a Model name above)")
+        self.force = QCheckBox("Make sure the model has at least this context (restarts the model server if needed)")
         self.force.setChecked(CFG["force_gpu"])
         self.ctx = self.spin(1024, 65536, CFG["ctx"], 1024)
         self.prompt = QComboBox()
@@ -962,7 +950,7 @@ class SettingsDialog(QDialog):
                          ("Max tool result characters", self.result),
                          ("Temperature", self.temp), ("Request timeout (s)", self.timeout),
                          ("Past questions remembered", self.history), ("", self.hidden),
-                         ("", self.force), ("Context length for reload", self.ctx),
+                         ("", self.force), ("Context length", self.ctx),
                          ("", self.auto_ro), ("", self.stream), ("", self.debug),
                          ("Skip confirmation for", self.autos)):
             form.addRow(label, w)
@@ -1010,10 +998,8 @@ class SettingsDialog(QDialog):
         self.d_show_think.setChecked(CFG["daemon_show_thinking"])
         self.d_eject = QCheckBox("Eject Clippy's model before launching, if the daemon uses a different one")
         self.d_eject.setChecked(CFG["daemon_eject"])
-        self.d_load = QCheckBox("Load the model with the context length above (via lms)")
+        self.d_load = QCheckBox("Load the model with at least the context length above")
         self.d_load.setChecked(CFG["daemon_load"])
-        self.d_gpu = QLineEdit(str(CFG["daemon_gpu"]))
-        self.d_gpu.setPlaceholderText("blank = LM Studio decides; off, max or 0-1")
         self.d_sandbox = QCheckBox("Run in a sandbox: changes stay separate until you /review and /apply them")
         self.d_sandbox.setChecked(CFG["daemon_sandbox"])
         self.d_sandbox.setToolTip("Uses bubblewrap. Your home folder is copy-on-write, system folders are read-only,\n"
@@ -1051,7 +1037,7 @@ class SettingsDialog(QDialog):
                          ("Max tool steps per request", self.d_steps),
                          ("Max tool output characters", self.d_result),
                          ("Command timeout (s)", self.d_cmd_timeout), ("Approvals", self.d_approval),
-                         ("", self.d_eject), ("", self.d_load), ("GPU offload", self.d_gpu),
+                         ("", self.d_eject), ("", self.d_load),
                          ("Sandbox", self.d_sandbox), ("", self.d_sb_net), ("", self.d_sb_auto),
                          ("Terminal", self.d_term), ("Start folder", self.d_workdir),
                          ("MCP config files", self.d_mcp), ("Extra skill folders", self.d_skills),
@@ -1164,7 +1150,6 @@ class SettingsDialog(QDialog):
                        daemon_thinking={"on": True, "off": False}.get(self.d_think.currentData()),
                        daemon_show_thinking=self.d_show_think.isChecked(),
                        daemon_eject=self.d_eject.isChecked(), daemon_load=self.d_load.isChecked(),
-                       daemon_gpu=self.d_gpu.text().strip(),
                        daemon_sandbox=self.d_sandbox.isChecked(),
                        daemon_sandbox_network=self.d_sb_net.isChecked(),
                        daemon_sandbox_auto=self.d_sb_auto.isChecked(),
@@ -1335,7 +1320,7 @@ class Clippy(QWidget):
         gear = QPushButton("Settings")
         gear.clicked.connect(self.open_settings)
         self.eject = QPushButton("⏏")
-        self.eject.setToolTip("Unload all models from LM Studio")
+        self.eject.setToolTip("Unload all models from the model server")
         self.eject.setFixedWidth(28)
         self.eject.setStyleSheet("padding: 3px 0px; font-size: 11pt;")
         self.eject.clicked.connect(lambda: self.unload_models())

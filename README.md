@@ -1,6 +1,6 @@
 # Clippy
 
-A local AI assistant for the Linux desktop (built on Fedora KDE), running entirely on your own machine through [LM Studio](https://lmstudio.ai). It has two parts:
+A local AI assistant for the Linux desktop (built on Fedora KDE), running entirely on your own machine through [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`, which Clippy starts and manages itself. It has two parts:
 
 - **Clippy** (`clippy.py`): a paperclip that lives in the system tray. Ask it to dim the screen, pause the music, find a file, or tell you what's eating your RAM. It always asks before acting.
 - **Clippy Daemon** (`clippy_daemon.py`): a terminal agent for command-line work. It runs shell commands, edits files, uses Agent Skills and MCP servers, and can do everything in a copy-on-write **sandbox** first so you can review the changes before they touch your real system.
@@ -103,7 +103,10 @@ At each step of `/apply` you can **`[e]dit`** the step before it runs (rename a 
 
 ## Install
 
-You need **Linux with KDE Plasma** (other desktops mostly work too), **Python 3.10+** and **LM Studio** with its `lms` CLI. LM Studio is not included: install it, download a model with tool-calling support and start its local server.
+You need **Linux with KDE Plasma** (other desktops mostly work too), **Python 3.10+**, **llama.cpp's `llama-server`** and a model with tool-calling support in GGUF format.
+
+- **llama-server:** download a CPU build from the [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) (`llama-bNNNN-bin-ubuntu-x64.tar.gz`; it runs on Fedora too) and put `llama-server` on your PATH, for example in `~/.local/bin`. Use a recent build, because prompt caching for hybrid models such as LFM2.5 was fixed in 2026.
+- **Models:** Clippy uses every `.gguf` file in `~/.lmstudio/models` and `~/.local/share/clippy/models`, so models you downloaded with LM Studio keep working. Download more from Hugging Face into either folder. Tested with LFM2.5-8B-A1B and Qwen3-30B-A3B.
 
 ```sh
 sudo dnf install -y python3-pyqt6 brightnessctl playerctl ripgrep bubblewrap   # Fedora
@@ -112,6 +115,8 @@ cd Clippy
 ./install.sh        # checks dependencies, installs the daemon sprite, adds Clippy to autostart
 python3 clippy.py &
 ```
+
+Clippy starts `llama-server` on `127.0.0.1:8080` the first time it needs a model, and leaves it running. The server loads and unloads models on request, one at a time by default. The details are in `llm_server.py`.
 
 `./install.sh --no-autostart` skips the login entry, and `./install.sh --uninstall` removes it. Keep `clippy.py` and `clippy_daemon.py` in the same folder, because Clippy finds the daemon next to itself.
 
@@ -126,7 +131,19 @@ Everything lives in `~/.config/clippy/`:
 | `mcp.json` | MCP servers: `{"mcpServers": {"name": {"command": "...", "args": [...]}}}` |
 | `clippy_daemon.png` | The daemon's pixel-art mascot (edit freely) |
 | `notify.sh` / `notify.log` | The `/notify` script and its output |
+| `llama-models.ini` | The model list `llama-server` reads, written from your model files: context length, threads and sampling per model. Rewritten automatically; set `llm_*` keys in `settings.json` instead. |
+| `llama-api-key` | The local server's API key, so web pages in your browser can't use it |
 | `sessions/` | A log of each Clippy Daemon session (the newest 30), for finding out what went wrong |
+
+Model server settings in `settings.json`:
+- `llm_models_dirs`: folders to scan for models
+- `llm_threads`: CPU threads (0 = physical cores)
+- `llm_max_models`: models loaded at once
+- `llm_ctx`: the default context length
+- `llm_idle_minutes`: unload models after this long idle
+- `llm_model_args`: extra `llama-server` flags per model, such as `{"qwen3-30b-a3b": {"ctx-size": 8192}}`
+
+Set `llm_server` to `false` to use a server you run yourself at `base`. The server's log is `~/.cache/clippy/llama-server.log`.
 
 The sandbox's data lives in `/var/tmp/clippy-sandbox-$UID`. It has to be outside `$HOME` because overlayfs won't stack a folder on top of itself.
 

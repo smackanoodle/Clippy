@@ -29,7 +29,12 @@ if [ -n "$missing" ]; then
 else
     echo "  All found."
 fi
-command -v lms >/dev/null || echo "  Note: LM Studio's 'lms' CLI isn't on PATH. Install LM Studio and run 'lms bootstrap'."
+command -v llama-server >/dev/null || [ -x "$HOME/.local/bin/llama-server" ] || {
+    echo "  Note: llama-server isn't installed. Download a CPU build (llama-bNNNN-bin-ubuntu-x64.tar.gz) from"
+    echo "        https://github.com/ggml-org/llama.cpp/releases, unpack it and link llama-server into ~/.local/bin."
+}
+[ -n "$(find "$HOME/.lmstudio/models" "$HOME/.local/share/clippy/models" -name '*.gguf' 2>/dev/null | head -1)" ] ||
+    echo "  Note: no .gguf models found. Put one in ~/.local/share/clippy/models (LM Studio's ~/.lmstudio/models works too)."
 
 mkdir -p "$CONF"
 if [ ! -e "$CONF/clippy_daemon.png" ]; then
