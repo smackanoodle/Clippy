@@ -67,7 +67,7 @@ DAEMON_DEFAULTS = {
     "daemon_base": "",            # blank = Clippy's server address
     "daemon_model": "",           # blank = Clippy's model
     "daemon_ctx": 16384,          # context length to load the model with
-    "daemon_max_tokens": 2048,    # max tokens per reply
+    "daemon_max_tokens": 4096,    # max tokens per reply (thinking counts too: small models think a lot)
     "daemon_temperature": 0.2,
     "daemon_max_steps": 30,       # tool rounds per request
     "daemon_notes": True,         # keep a log of files made/changed (NOTES) and show recent ones to the model
@@ -1597,7 +1597,9 @@ HINTS = [
                 r"\.desktop|the|my|existing)\b.*\b(program|cli|app|game|tool|script|utility)\b)(?!.*\bshortcut)"
                 r".*\b(make|write|create|build|code)\b.*\b(program|cli|app|game|tool|script|utility)\b", re.I | re.S),
      "Write it as one Python 3 file (standard library only) with the write tool, then test it by piping input, "
-     "e.g. printf 'shake\\nquit\\n' | python3 <file>. If a test fails, rewrite the whole file with write."),
+     "e.g. printf 'shake\\nquit\\n' | python3 <file>. If a person types into it, print a short greeting and "
+     "read with input('> ') in a loop (so it does not look frozen), and stop on quit or end of input. "
+     "If a test fails, rewrite the whole file with write."),
     (re.compile(r"\b(desktop|app menu)\b.*\b(shortcut|launcher|icon)\b|\b(shortcut|launcher|icon)\b.*\bdesktop\b", re.I),
      "A desktop shortcut is a file ~/Desktop/<name>.desktop with lines: [Desktop Entry], Type=Application, "
      "Name=<name>, Exec=<command>, Terminal=true (for a program you type into), Icon=utilities-terminal. "
@@ -1868,7 +1870,7 @@ class Agent:
         STATUS.restart(reading)
         t_start = time.time()
         content, calls, usage, started, ttft = "", {}, None, False, None
-        n_think = 0
+        n_think, self.cut_off = 0, False
         live = {"think": 0, "think_t0": None, "tool_t0": None, "names": "", "size": 0}  # read by the spinner
 
         def total(t):
@@ -1905,6 +1907,8 @@ class Agent:
                     if not chunk.get("choices"):
                         continue
                     delta = chunk["choices"][0].get("delta") or {}
+                    if chunk["choices"][0].get("finish_reason"):
+                        self.cut_off = chunk["choices"][0]["finish_reason"] == "length"
                     if ttft is None and (delta.get("content") or delta.get("reasoning_content")
                                          or delta.get("reasoning") or delta.get("tool_calls")):
                         ttft = time.time() - t_start
@@ -2179,6 +2183,10 @@ class Agent:
                             result = self.run_tool(name, args)
                         except ValueError:
                             result = "Error: arguments were not valid JSON; try again."
+                            if getattr(self, "cut_off", False):  # thinking + a long edit ran past max_tokens
+                                result = ("Error: your reply hit the length limit, so this call was cut off and did "
+                                          "nothing. Send a shorter call: for a whole file use write with just the "
+                                          "file; for edit, use only the few lines that change.")
                         except KeyboardInterrupt:
                             result, stop = "Interrupted by the user.", True
                     key = (name, call["function"].get("arguments") or "")
