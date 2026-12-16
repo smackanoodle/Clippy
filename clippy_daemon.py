@@ -31,6 +31,7 @@ result matches; before each step you can edit it or find-and-replace text in the
 /notify sets a script to run after each request finishes (e.g. a desktop notification); it gets the
 status and the final reply in CLIPPY_* environment variables. Saved as daemon_notify.
 """
+import difflib
 import argparse
 import base64
 import fnmatch
@@ -877,7 +878,7 @@ class Tools:
         old, new = str(a["old_string"]), str(a["new_string"])
         n = text.count(old)
         if not old or n == 0:
-            raise RuntimeError("old_string not found; read the file and copy it exactly")
+            raise RuntimeError("old_string not found" + near_miss(text, old))
         if n > 1 and not a.get("replace_all"):
             raise RuntimeError(f"old_string matches {n} times; add more context or set replace_all")
         p.write_text(text.replace(old, new) if a.get("replace_all") else text.replace(old, new, 1))
@@ -1589,7 +1590,25 @@ HINTS = [
      "To list files by size, run: find <folder> -type f -printf '%s %p\\n' | sort -nr | head"),
     (re.compile(r"\.csv\b", re.I),
      "Look at the CSV header line first (head -3 <file>) to see which column holds what."),
+    # small models write broken bash (quoting, ${...} syntax) and can't fix it; Python they get right
+    (re.compile(r"^(?!.*\b(bash|shell|sh|zsh|javascript|js|node|rust|go|c\+\+|java|ruby|php|html)\b)"
+                r".*\b(make|write|create|build|code)\b.*\b(program|cli|app|game|tool|script|utility)\b", re.I | re.S),
+     "Write it as one Python 3 file (standard library only) with the write tool, then test it by piping input, "
+     "e.g. printf 'shake\\nquit\\n' | python3 <file>. If a test fails, rewrite the whole file with write."),
 ]
+
+
+def near_miss(text, old):
+    """For a failed edit: the part of the file closest to old_string, so the model can copy it exactly."""
+    lines, want = text.splitlines(), old.strip().splitlines()
+    if not lines or not want:
+        return "; read the file and copy it exactly"
+    k = len(want)
+    best = max(range(max(1, len(lines) - k + 1)),
+               key=lambda i: difflib.SequenceMatcher(None, "\n".join(lines[i:i + k]), old.strip()).ratio())
+    near = "\n".join(lines[best:best + k])
+    return (f". The closest text in the file (lines {best + 1}-{best + len(lines[best:best + k])}) is:\n{near}\n"
+            "Copy old_string from this exactly, or rewrite the whole file with write.")
 
 
 def hints_for(text):
