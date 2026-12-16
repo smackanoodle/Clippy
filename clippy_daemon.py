@@ -58,6 +58,7 @@ from pathlib import Path
 HOME = Path.home()
 CONFIG = HOME / ".config" / "clippy" / "settings.json"
 HISTORY = HOME / ".config" / "clippy" / "daemon_history"
+NOTES = HOME / ".config" / "clippy" / "daemon_notes.md"  # one line per finished request that changed files
 SESSIONS = HOME / ".config" / "clippy" / "sessions"  # a JSONL log per session, for finding out what went wrong
 SPEEDS = HOME / ".config" / "clippy" / "daemon_speeds.json"  # learned prompt-reading speed per model
 
@@ -69,6 +70,7 @@ DAEMON_DEFAULTS = {
     "daemon_max_tokens": 2048,    # max tokens per reply
     "daemon_temperature": 0.2,
     "daemon_max_steps": 30,       # tool rounds per request
+    "daemon_notes": True,         # keep a log of files made/changed (NOTES) and show recent ones to the model
     "daemon_max_result": 6000,    # chars of tool output kept
     "daemon_timeout": 900,        # seconds per model request
     "daemon_cmd_timeout": 120,    # default seconds per bash command
@@ -1591,11 +1593,51 @@ HINTS = [
     (re.compile(r"\.csv\b", re.I),
      "Look at the CSV header line first (head -3 <file>) to see which column holds what."),
     # small models write broken bash (quoting, ${...} syntax) and can't fix it; Python they get right
-    (re.compile(r"^(?!.*\b(bash|shell|sh|zsh|javascript|js|node|rust|go|c\+\+|java|ruby|php|html)\b)"
+    (re.compile(r"^(?!.*\b(bash|shell|sh|zsh|javascript|js|node|rust|go|c\+\+|java|ruby|php|html|shortcut|launcher|"
+                r"\.desktop|the|my|existing)\b.*\b(program|cli|app|game|tool|script|utility)\b)(?!.*\bshortcut)"
                 r".*\b(make|write|create|build|code)\b.*\b(program|cli|app|game|tool|script|utility)\b", re.I | re.S),
      "Write it as one Python 3 file (standard library only) with the write tool, then test it by piping input, "
      "e.g. printf 'shake\\nquit\\n' | python3 <file>. If a test fails, rewrite the whole file with write."),
+    (re.compile(r"\b(desktop|app menu)\b.*\b(shortcut|launcher|icon)\b|\b(shortcut|launcher|icon)\b.*\bdesktop\b", re.I),
+     "A desktop shortcut is a file ~/Desktop/<name>.desktop with lines: [Desktop Entry], Type=Application, "
+     "Name=<name>, Exec=<command>, Terminal=true (for a program you type into), Icon=utilities-terminal. "
+     "For a script, find it first (glob or ls) and use Exec=python3 <full path> (or bash <full path>). "
+     "Then chmod +x the .desktop file."),
 ]
+
+
+def read_notes(n=8):
+    try:
+        return [l for l in NOTES.read_text().splitlines() if l.startswith("- ")][-n:]
+    except OSError:
+        return []
+
+
+def write_note(request, msgs, cwd):
+    """After a finished request, note the files it wrote or edited (successfully), so later sessions know."""
+    ok = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"
+          and not str(m.get("content", "")).startswith(("Error", "Skipped", "The user declined"))}
+    files = []
+    for m in msgs:
+        for c in m.get("tool_calls") or []:
+            try:
+                a = json.loads(c["function"]["arguments"] or "{}")
+            except ValueError:
+                continue
+            if c["function"]["name"] in ("write", "edit") and c.get("id") in ok and a.get("path"):
+                f = str((Path(cwd) / os.path.expanduser(str(a["path"]))).resolve()).replace(str(HOME), "~", 1)
+                if f not in files:
+                    files.append(f)
+    if not files:
+        return
+    ask = " ".join(request.split("\n\n(Hint:")[0].split())
+    line = f"- {datetime.now():%Y-%m-%d}: \"{clip(ask, 90)}\" -> {', '.join(files[:5])}"
+    try:
+        NOTES.parent.mkdir(parents=True, exist_ok=True)
+        old = NOTES.read_text().splitlines() if NOTES.exists() else ["# Clippy Daemon notes (edit or delete freely)"]
+        NOTES.write_text("\n".join((old + [line])[-200:]) + "\n")
+    except OSError:
+        pass
 
 
 def near_miss(text, old):
@@ -1617,14 +1659,15 @@ def hints_for(text):
 
 
 def json_reply(content):
-    """The reply as a JSON object if that is all it is (bare or in a ```json fence), else None."""
-    m = re.fullmatch(r"\s*(?:```(?:json)?\s*)?([\[{].*[\]}])\s*(?:```)?\s*", content or "", re.S)
+    """The reply as a JSON object if it starts with one (bare or in a ```json fence), else None. Text may follow
+    it: small models often add "I've created the file..." after commands they never ran."""
+    m = re.match(r"\s*(?:```(?:json)?\s*)?(?=[\[{])", content or "")
     try:
-        obj = json.loads(m.group(1)) if m else None
+        obj = json.JSONDecoder().raw_decode(content, m.end())[0] if m else None
     except ValueError:
         return None
     if isinstance(obj, list):  # a bare list of commands
-        obj = {"commands": obj}
+        obj = {"commands": obj} if obj and all(isinstance(x, (str, dict)) for x in obj) else None
     return obj if isinstance(obj, dict) else None
 
 
@@ -1695,6 +1738,9 @@ class Agent:
             if p.is_file():
                 text += f"\n\nProject instructions from {p}:\n" + clip(p.read_text(errors="replace"), 4000)
                 break
+        if getattr(self, "notes", None):
+            text += ("\n\nFiles you made or changed in earlier sessions (newest last; they may have changed since):\n"
+                     + "\n".join(self.notes))
         if getattr(self, "earlier", None):
             text += ("\n\nEarlier in this conversation (trimmed to save space; reload a skill if you need its "
                      "instructions again):\n" + "\n".join("- " + e for e in self.earlier[-4:]))
@@ -1702,6 +1748,7 @@ class Agent:
 
     def reset(self):
         self.earlier = []
+        self.notes = read_notes() if CFG["daemon_notes"] else []  # fixed for the session: keeps the prompt cached
         self.web = False  # web tools offered (see WEB_WORDS)
         self.messages = [{"role": "system", "content": self.system_prompt()}]
         self.skill_tools = {}
@@ -2045,8 +2092,10 @@ class Agent:
 
     def turn(self, text):
         """One user request, then the /notify script (if set) once it has finished."""
-        t0, self.status, self.steps = time.time(), "error", 0
+        t0, self.status, self.steps, start = time.time(), "error", 0, len(self.messages)
         result = self._turn(text)
+        if self.status == "done" and CFG["daemon_notes"] and not self.sandbox:
+            write_note(text, self.messages[start:], self.cwd)
         if self.status != "interrupted":
             last = self.messages[-1] if self.messages else {}
             reply = last.get("content") or "" if last.get("role") == "assistant" else ""
