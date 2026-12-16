@@ -5,6 +5,7 @@ Launch it from Clippy's  >_  button (ejects Clippy's model if the daemon uses an
     python3 clippy_daemon.py                    interactive session
     python3 clippy_daemon.py -p "task"          one-shot (scripts/cron); add --yes to skip approvals
     git diff | python3 clippy_daemon.py -p "write a commit message for this"
+    python3 clippy_daemon.py --claude           open Claude Code on the local model instead (Settings > Agent)
 
 Settings: the daemon_* keys in ~/.config/clippy/settings.json (Clippy > Settings > Clippy Daemon tab).
 
@@ -89,6 +90,8 @@ DAEMON_DEFAULTS = {
     "daemon_notify": "",          # script run after each request finishes ("" = none); see /notify
     "daemon_pdf_dir": "~/Documents/Datasheets",  # where web_fetch saves PDFs; default folder for the pdf tools
     "daemon_search_url": "",      # "" = DuckDuckGo; or a SearXNG address (http://localhost:8888) for web_search
+    "daemon_agent": "clippy",     # what the >_ button opens: clippy (this agent) | claude (Claude Code on LM Studio)
+    "daemon_claude_ctx": 32768,   # context to load the model with for Claude Code (its prompt alone is ~10k tokens)
 }
 
 SKILL_DIRS = [".agents/skills", "~/.config/clippy/skills", "~/.agents/skills", "~/.openclaw/skills",
@@ -308,6 +311,30 @@ def ensure_model(model, no_load=False):
                              "or change the model in Clippy > Settings > Clippy Daemon; if it ran out of memory, "
                              "lower the context length."))
     return model
+
+
+def run_claude_code(model, cwd):
+    """Replace this process with Claude Code, pointed at LM Studio's Anthropic-compatible /v1/messages endpoint
+    and the local model. Claude Code's own prompt is ~10k tokens, so the model needs a big context; on a CPU the
+    first reply of a session takes minutes (measured: 185 s on a T480 with LFM2.5-8B-A1B)."""
+    claude = shutil.which("claude") or str(HOME / ".local" / "bin" / "claude")
+    if not os.path.exists(claude):
+        raise SystemExit(err("Claude Code isn't installed: https://code.claude.com/docs/en/setup"))
+    base = (CFG["daemon_base"] or CFG["base"]).strip().rstrip("/")
+    base = base[:-3] if base.endswith("/v1") else base  # Claude Code adds /v1/messages itself
+    # drop session variables inherited when this is started from inside another Claude Code session
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_") and k != "CLAUDECODE"}
+    env.update(ANTHROPIC_BASE_URL=base,
+               ANTHROPIC_AUTH_TOKEN=os.environ.get("LM_API_TOKEN", "lmstudio"),
+               ANTHROPIC_MODEL=model,
+               ANTHROPIC_DEFAULT_HAIKU_MODEL=model,   # background tasks use the same local model
+               CLAUDE_CODE_MAX_CONTEXT_TOKENS=str(CFG["daemon_ctx"]),
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+    env.pop("ANTHROPIC_API_KEY", None)  # an Anthropic key would be sent to LM Studio and take precedence
+    info(f"Starting Claude Code with {model} on {base} ({CFG['daemon_ctx']}-token context). "
+         "On a CPU the first reply can take a few minutes while it reads Claude Code's prompt.")
+    os.chdir(os.path.expanduser(cwd or "~"))
+    os.execvpe(claude, [claude, "--model", model], env)
 
 
 # ------------------------------------------------------------------ skills
@@ -2477,6 +2504,8 @@ def main():
     ap.add_argument("--apply", nargs="?", const="replay", choices=["replay", "files"],
                     help="apply the sandbox to the real system (replay actions, or copy files), then exit")
     ap.add_argument("--discard", action="store_true", help="throw away the sandbox, then exit")
+    ap.add_argument("--claude", action="store_true",
+                    help="open Claude Code on the local model instead (loads it with daemon_claude_ctx)")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.worker:
@@ -2497,6 +2526,10 @@ def main():
         CFG["daemon_ctx"] = args.ctx
     if args.cwd:
         CFG["daemon_workdir"] = args.cwd
+    if args.claude:
+        CFG["daemon_ctx"] = args.ctx or CFG["daemon_claude_ctx"]
+        model = ensure_model(args.model or CFG["daemon_model"] or CFG["model"], args.no_load)
+        return run_claude_code(model, CFG["daemon_workdir"])
     mode = "yolo" if args.yes else (args.mode or CFG["daemon_approval"])
     model = ensure_model(args.model or CFG["daemon_model"] or CFG["model"], args.no_load)
     use_sandbox = CFG["daemon_sandbox"] if args.sandbox is None else args.sandbox

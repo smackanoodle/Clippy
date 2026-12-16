@@ -975,6 +975,14 @@ class SettingsDialog(QDialog):
         """Settings for Clippy Daemon, the terminal agent opened by the >_ button."""
         page = QWidget()
         form = QFormLayout(page)
+        self.d_agent = QComboBox()
+        self.d_agent.addItem("Clippy Daemon (small prompt, made for small local models)", "clippy")
+        self.d_agent.addItem("Claude Code on the local model (needs a big context; slow on a CPU)", "claude")
+        self.d_agent.setCurrentIndex(max(0, self.d_agent.findData(CFG.get("daemon_agent", "clippy"))))
+        self.d_agent.setToolTip("Claude Code's own prompt is ~10k tokens. On a T480 CPU its first reply took about\n"
+                                "3 minutes, and a small model often picked the wrong command. The Clippy Daemon\n"
+                                "settings below don't apply to it, except the model, server, terminal and folder.")
+        self.d_claude_ctx = self.spin(16384, 262144, CFG.get("daemon_claude_ctx", 32768), 4096)
         self.d_model = model_box(CFG["daemon_model"], "blank = same model as Clippy")
         self.d_base = QLineEdit(CFG["daemon_base"])
         self.d_base.setPlaceholderText("blank = same server as Clippy")
@@ -1036,7 +1044,8 @@ class SettingsDialog(QDialog):
         self.d_search.setPlaceholderText("blank = DuckDuckGo, then Bing; or a SearXNG address")
         self.d_skills.setToolTip("Always searched: ./.agents/skills, ~/.config/clippy/skills, ~/.agents/skills,\n"
                                  "~/.openclaw/skills, ~/.openclaw/workspace/skills, ~/.lmstudio/skills")
-        for label, w in (("Model", self.d_model), ("Server address", self.d_base),
+        for label, w in (("Agent for the >_ button", self.d_agent), ("Claude Code context length", self.d_claude_ctx),
+                         ("Model", self.d_model), ("Server address", self.d_base),
                          ("Context length", self.d_ctx), ("Max tokens per reply", self.d_tokens),
                          ("Temperature", self.d_temp), ("Thinking", self.d_think), ("", self.d_show_think),
                          ("Max tool steps per request", self.d_steps),
@@ -1146,7 +1155,8 @@ class SettingsDialog(QDialog):
                    auto_tools=[self.autos.item(i).text() for i in range(self.autos.count())
                                if self.autos.item(i).checkState() == Qt.CheckState.Checked])
         if DAEMON_DEFAULTS:
-            CFG.update(daemon_model=self.d_model.currentText().strip(), daemon_base=self.d_base.text().strip(),
+            CFG.update(daemon_agent=self.d_agent.currentData(), daemon_claude_ctx=self.d_claude_ctx.value(),
+                       daemon_model=self.d_model.currentText().strip(), daemon_base=self.d_base.text().strip(),
                        daemon_ctx=self.d_ctx.value(), daemon_max_tokens=self.d_tokens.value(),
                        daemon_temperature=self.d_temp.value(), daemon_max_steps=self.d_steps.value(),
                        daemon_max_result=self.d_result.value(), daemon_cmd_timeout=self.d_cmd_timeout.value(),
@@ -1330,7 +1340,7 @@ class Clippy(QWidget):
         self.eject.setStyleSheet("padding: 3px 0px; font-size: 11pt;")
         self.eject.clicked.connect(lambda: self.unload_models())
         self.daemon = QPushButton(">_")
-        self.daemon.setToolTip("Clippy Daemon: open Clippy as a terminal agent")
+        self.daemon.setToolTip("Open the terminal agent (Clippy Daemon, or Claude Code: see Settings)")
         self.daemon.setFixedWidth(28)
         self.daemon.setStyleSheet("padding: 3px 0px; font-family: monospace; font-weight: bold;")
         self.daemon.clicked.connect(self.launch_daemon)
@@ -1597,8 +1607,9 @@ class Clippy(QWidget):
         workdir = os.path.expanduser(CFG["daemon_workdir"] or "~")
         if os.path.basename(term[0]) == "konsole":
             term += ["--workdir", workdir]
-        spawn(term + ["-e", sys.executable, str(DAEMON_SCRIPT)])
-        self.say("System", "Opened Clippy Daemon in " + term[0])
+        claude = CFG.get("daemon_agent") == "claude"
+        spawn(term + ["-e", sys.executable, str(DAEMON_SCRIPT)] + (["--claude"] if claude else []))
+        self.say("System", ("Opened Claude Code (local model) in " if claude else "Opened Clippy Daemon in ") + term[0])
         if self.tray:
             self.setVisible(False)
 
