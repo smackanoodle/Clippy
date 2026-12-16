@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Clippy v2: local assistant for LM Studio (Fedora KDE).
 
-Two-stage tools: keywords (or a quick router call) pick which tools the model
-sees, so the prompt stays small. Every action asks first.
+Two-stage tools: keywords pick which tools the model sees (it can ask for more with
+request_tools), so the prompt stays small. Every action asks first.
 
 Setup:  sudo dnf install python3-pyqt6 brightnessctl playerctl ripgrep
 Run:    python3 clippy.py   (LM Studio server running, model loaded)
@@ -704,11 +704,16 @@ def text_tool_call(reply, active):
         obj = json.loads(m.group(1)) if m else None
     except ValueError:
         return []
-    if not isinstance(obj, dict) or obj.get("name") not in set(active) | {"request_tools"}:
-        return []
-    args = obj.get("arguments", obj.get("parameters", {}))
-    return [{"id": "text%d" % int(time.time() * 1000), "type": "function",
-             "function": {"name": obj["name"], "arguments": args if isinstance(args, str) else json.dumps(args)}}]
+    items = obj.get("tool_calls") if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list) else [obj]
+    calls = []
+    for i, it in enumerate(items):
+        it = it.get("function", it) if isinstance(it, dict) else {}
+        if it.get("name") not in set(REG) | {"request_tools"}:  # a tool not on offer gets "call request_tools first"
+            return []
+        args = it.get("arguments", it.get("parameters", {}))
+        calls.append({"id": "text%d_%d" % (int(time.time() * 1000), i), "type": "function",
+                      "function": {"name": it["name"], "arguments": args if isinstance(args, str) else json.dumps(args)}})
+    return calls
 
 
 def prune(msgs):
@@ -824,10 +829,10 @@ class Call(QThread):
     failed = pyqtSignal(str)
     progress = pyqtSignal(int, float)
 
-    def __init__(self, messages, tools=None, max_tokens=None, router=False):
+    def __init__(self, messages, tools=None, max_tokens=None, quick=False):
         super().__init__()
         self.messages, self.tools, self.max_tokens = messages, tools, max_tokens
-        self.router = router
+        self.quick = quick  # with thinking "force": skip the model's reasoning for this call
 
     def run(self):
         try:
@@ -845,8 +850,11 @@ class Call(QThread):
                 body["max_tokens"] = self.max_tokens
             think = CFG.get("thinking")
             if think is not None:  # None = leave it out, for models without a thinking switch
-                # the router only has 60 tokens to name tools, so never let it think
-                body["chat_template_kwargs"] = {"enable_thinking": bool(think) and not self.router}
+                body["chat_template_kwargs"] = {"enable_thinking": think is True}
+            if think == "force" and self.quick:
+                # Some reasoning models (LFM2.5) ignore enable_thinking. Starting the reply with an empty think
+                # block makes them skip it: ~2-3 s instead of ~8 s per call, with the same tool choices.
+                body["messages"] = self.messages + [{"role": "assistant", "content": "<think>\n</think>\n"}]
             req = urllib.request.Request(api("/chat/completions"), json.dumps(body).encode(),
                                          {"Content-Type": "application/json"})
             if CFG["debug"]:
@@ -935,7 +943,10 @@ class SettingsDialog(QDialog):
         self.think.addItem("Don't send enable_thinking (model has no switch)", "omit")
         self.think.addItem("Send enable_thinking: true", "on")
         self.think.addItem("Send enable_thinking: false", "off")
-        self.think.setCurrentIndex(self.think.findData({True: "on", False: "off"}.get(CFG.get("thinking"), "omit")))
+        self.think.addItem("Force off for simple actions: empty think block (if the model ignores the switch)",
+                           "force")
+        self.think.setCurrentIndex(self.think.findData(
+            {True: "on", False: "off", "force": "force"}.get(CFG.get("thinking"), "omit")))
         self.auto_ro = QCheckBox("Auto-approve read-only tools (info, search, list)")
         self.auto_ro.setChecked(CFG["auto"])
         self.autos = QListWidget()
@@ -1131,7 +1142,7 @@ class SettingsDialog(QDialog):
                    stream=self.stream.isChecked(), debug=self.debug.isChecked(),
                    auto=self.auto_ro.isChecked(), force_gpu=self.force.isChecked(), ctx=self.ctx.value(),
                    prompt=self.prompt.currentData(),
-                   thinking={"on": True, "off": False}.get(self.think.currentData()),
+                   thinking={"on": True, "off": False, "force": "force"}.get(self.think.currentData()),
                    auto_tools=[self.autos.item(i).text() for i in range(self.autos.count())
                                if self.autos.item(i).checkState() == Qt.CheckState.Checked])
         if DAEMON_DEFAULTS:
@@ -1654,7 +1665,10 @@ class Clippy(QWidget):
     def ask(self):
         self.busy("thinking...")
         tools = [schema(n) for n in self.active] + [request_schema()]
-        self.start(Call(self.messages, tools), self.handle)
+        # Skip reasoning only when every tool on offer is a plain action: tested on LFM2.5, it then still picks
+        # the right action, but for questions and file reading it answered badly or claimed actions it never ran.
+        quick = bool(self.active) and not any(REG[n]["safe"] or n == "read_file" for n in self.active)
+        self.start(Call(self.messages, tools, quick=quick), self.handle)
 
     def handle(self, msg):
         calls = msg.get("tool_calls") or []
@@ -1681,6 +1695,7 @@ class Clippy(QWidget):
             if reply and self.tray and not self.isVisible():
                 self.tray.showMessage("Clippy", reply[:200], QSystemTrayIcon.MessageIcon.NoIcon, 6000)
             return self.finish()
+        done = []  # results of actions that really ran this step
         for c in calls:
             name = c["function"]["name"]
             try:
@@ -1700,7 +1715,18 @@ class Clippy(QWidget):
             else:
                 self.ran.add((name, json.dumps(args, sort_keys=True)))
                 result = self.confirm_and_run(name, args)
+                done.append(result)
             self.messages.append({"role": "tool", "tool_call_id": c["id"], "content": result[:CFG["max_result"]]})
+        # Only actions ran, all worked, and nothing to read back: the results ("Volume set to 30%") already say it,
+        # so skip the extra model call that would just rephrase them (saves ~10 s with a reasoning model).
+        if (len(done) == len(calls) and not any(REG[n]["safe"] or n == "read_file" for n in self.active)
+                and not any(r.startswith(("Error", "Unknown tool", "The user declined")) for r in done)):
+            text = ". ".join(r.rstrip(".") for r in done) + "."
+            self.messages.append({"role": "assistant", "content": text})
+            self.say("Clippy", "Done!")
+            if self.tray and not self.isVisible():
+                self.tray.showMessage("Clippy", text[:200], QSystemTrayIcon.MessageIcon.NoIcon, 6000)
+            return self.finish()
         self.steps += 1
         if self.steps >= CFG["max_steps"]:
             self.say("Clippy", "I'll stop there for now.")
